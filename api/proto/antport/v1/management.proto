@@ -1,0 +1,57 @@
+syntax = "proto3";
+
+package antport.v1;
+
+option go_package = "antport/api/gen/go/antport/v1;antportv1";
+
+import "antport/v1/types.proto";
+
+// ManagementService is used by antportd local CLI subcommands (status/link/token).
+service ManagementService {
+  rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
+  rpc ListRoutes(ListRoutesRequest) returns (ListRoutesResponse);
+  rpc CreateRoute(CreateRouteRequest) returns (RouteInfo);
+  rpc DeleteRoute(DeleteRouteRequest) returns (DeleteRouteResponse);
+  rpc SwitchRoute(SwitchRouteRequest) returns (RouteInfo);
+  rpc CreateEnrollmentToken(CreateEnrollmentTokenRequest) returns (CreateEnrollmentTokenResponse);
+}
+
+message ListNodesRequest {}
+message ListNodesResponse {
+  repeated AgentNodeInfo nodes = 1;
+}
+
+message ListRoutesRequest {}
+message ListRoutesResponse {
+  repeated RouteInfo routes = 1;
+}
+
+message CreateRouteRequest {
+  string          source_ref       = 1;
+  string          sink_ref         = 2;
+  ModifierProfile modifier_profile = 3;
+}
+
+message DeleteRouteRequest {
+  uint32 route_id = 1;
+}
+
+message DeleteRouteResponse {
+  bool deleted = 1;
+}
+
+message SwitchRouteRequest {
+  string          source_endpoint_id      = 1;
+  string          target_sink_endpoint_id = 2;
+  ModifierProfile modifier_profile        = 3;
+}
+
+message CreateEnrollmentTokenRequest {
+  uint32 ttl_seconds = 1;
+}
+
+message CreateEnrollmentTokenResponse {
+  string token           = 1;
+  int64  expires_unix_ms = 2;
+  string hub_addr        = 3;
+}

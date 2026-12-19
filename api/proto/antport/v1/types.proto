@@ -1,0 +1,105 @@
+syntax = "proto3";
+
+package antport.v1;
+
+option go_package = "antport/api/gen/go/antport/v1;antportv1";
+
+enum MediaType {
+  MEDIA_TYPE_UNSPECIFIED = 0;
+  MEDIA_TYPE_HID         = 1;
+  MEDIA_TYPE_AUDIO       = 2;
+  MEDIA_TYPE_VIDEO       = 3;
+  MEDIA_TYPE_GATT        = 4;
+}
+
+enum Direction {
+  DIRECTION_UNSPECIFIED = 0;
+  DIRECTION_SOURCE      = 1;
+  DIRECTION_SINK        = 2;
+}
+
+enum LogicalRole {
+  LOGICAL_ROLE_UNSPECIFIED = 0;
+  LOGICAL_ROLE_WORKER      = 1; // Physical peripheral termination
+  LOGICAL_ROLE_CLIENT      = 2; // Virtual peripheral injection
+}
+
+enum NodeStatus {
+  NODE_STATUS_UNSPECIFIED = 0;
+  NODE_STATUS_ONLINE      = 1;
+  NODE_STATUS_OFFLINE     = 2;
+}
+
+enum RouteStatus {
+  ROUTE_STATUS_UNSPECIFIED = 0;
+  ROUTE_STATUS_PENDING     = 1;
+  ROUTE_STATUS_ACTIVE      = 2;
+  ROUTE_STATUS_SWITCHING   = 3;
+  ROUTE_STATUS_SUSPENDED   = 4;
+}
+
+enum ForwardMode {
+  FORWARD_MODE_UNSPECIFIED = 0;
+  FORWARD_MODE_DIRECT      = 1; // Agent-to-Agent P2P QUIC (default)
+  FORWARD_MODE_RELAY       = 2; // Fallback relay mode
+}
+
+enum ModifierProfile {
+  MODIFIER_PROFILE_UNSPECIFIED       = 0;
+  MODIFIER_PROFILE_RAW               = 1;
+  MODIFIER_PROFILE_MAC_SWAP_CMD_CTRL = 2;
+}
+
+message AudioFormat {
+  uint32 sample_rate    = 1; // 44100, 48000, 96000, 192000
+  uint32 channels       = 2; // 1, 2
+  uint32 bit_depth      = 3; // 16, 24, 32
+  string codec          = 4; // "pcm_s16le", "pcm_s24le", "opus"
+  bool   exclusive_mode = 5; // Bit-perfect WASAPI/ALSA exclusive output
+}
+
+message EndpointInfo {
+  string              endpoint_id  = 1;
+  string              node_id      = 2;
+  string              device_id    = 3; // LogicalDevice anchor (roaming-ready)
+  string              name         = 4;
+  LogicalRole         logical_role = 5;
+  MediaType           media_type   = 6;
+  Direction           direction    = 7;
+  string              transport    = 8; // EVDEV, WIN_RAWINPUT, MAC_CGEVENT, UINPUT, WIN_SENDINPUT, MAC_CGPOST, BT_HID, SPDIF
+  AudioFormat         audio_cap    = 9;
+  map<string, string> metadata     = 10;
+}
+
+message AgentNodeInfo {
+  string                node_id          = 1;
+  string                name             = 2;
+  string                os_type          = 3; // "linux" | "windows" | "darwin"
+  string                location_tag     = 4;
+  repeated string       data_plane_addrs = 5; // LAN QUIC candidate ip:port list
+  string                cert_fingerprint = 6; // SHA-256 hex of node leaf cert
+  NodeStatus            status           = 7;
+  int32                 ctrl_rtt_us      = 8;
+  int64                 last_seen_unix_ms = 9;
+  repeated EndpointInfo endpoints        = 10;
+}
+
+message RouteInfo {
+  uint32          route_id         = 1;
+  uint32          epoch            = 2; // 16-bit logical generation counter
+  string          source_ref       = 3; // endpoint_id or logical_device_id
+  string          sink_ref         = 4; // endpoint_id
+  MediaType       media_type       = 5;
+  ForwardMode     forward_mode     = 6;
+  ModifierProfile modifier_profile = 7;
+  RouteStatus     status           = 8;
+  int32           peer_rtt_us      = 9;
+}
+
+message HotkeySlot {
+  string          slot               = 1; // e.g. "1", "2", "3", "LOCAL"
+  string          hotkey             = 2; // e.g. "Ctrl+Alt+1"
+  string          source_endpoint_id = 3;
+  string          target_endpoint_id = 4;
+  ModifierProfile modifier_profile   = 5;
+}

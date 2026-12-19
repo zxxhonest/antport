@@ -1,0 +1,13 @@
+[Unit]
+Description=AntPort Unified Terminal Agent (ant-agent)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ant-agent run --config /etc/antport/ant-agent.yaml
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

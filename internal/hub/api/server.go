@@ -1,0 +1,413 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"antport/internal/hub/domain"
+	"antport/internal/hub/registry"
+	"antport/internal/hub/router"
+	"antport/internal/hub/store"
+	"antport/internal/security"
+	"antport/pkg/version"
+	"antport/web"
+)
+
+// Options configures the antportd HTTP REST + WebSocket API server.
+type Options struct {
+	ListenAddr     string
+	HubAdvertise   string // Control port address returned with enrollment tokens
+	WebDir         string
+	AllowedOrigins []string
+	TokenTTL       time.Duration
+	EscapeHotkey   string
+	CA             security.HubCA
+	Registry       registry.Registry
+	Coordinator    router.Coordinator
+	Dispatcher     router.CommandDispatcher
+	Repo           store.Repository
+	Broadcaster    EventBroadcaster
+	Logger         *slog.Logger
+}
+
+type httpServer struct {
+	opts   Options
+	server *http.Server
+	logger *slog.Logger
+	addr   string
+}
+
+// NewServer constructs antportd's decoupled REST/WebSocket API server.
+func NewServer(opts Options) Server {
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	if opts.Broadcaster == nil {
+		opts.Broadcaster = NewEventBroadcaster()
+	}
+	if opts.TokenTTL <= 0 {
+		opts.TokenTTL = 10 * time.Minute
+	}
+	if opts.EscapeHotkey == "" {
+		opts.EscapeHotkey = "RShift+RShift"
+	}
+	s := &httpServer{opts: opts, logger: opts.Logger}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/health", s.handleHealth)
+	mux.HandleFunc("/api/v1/nodes", s.handleNodes)
+	mux.HandleFunc("/api/v1/nodes/", s.handleNodeByID)
+	mux.HandleFunc("/api/v1/routes", s.handleRoutes)
+	mux.HandleFunc("/api/v1/routes/switch", s.handleSwitchRoute)
+	mux.HandleFunc("/api/v1/routes/", s.handleRouteByID)
+	mux.HandleFunc("/api/v1/hotkeys", s.handleHotkeys)
+	mux.HandleFunc("/api/v1/tokens", s.handleTokens)
+	mux.HandleFunc("/ws/v1/events", s.opts.Broadcaster.ServeWS)
+	mux.Handle("/", s.spaHandler())
+
+	s.server = &http.Server{
+		Addr:    opts.ListenAddr,
+		Handler: s.withCORS(mux),
+	}
+	return s
+}
+
+func (s *httpServer) Start(ctx context.Context) error {
+	ln, err := net.Listen("tcp", s.opts.ListenAddr)
+	if err != nil {
+		return err
+	}
+	s.addr = ln.Addr().String()
+	s.logger.Info("http api & webui listening", "addr", s.addr)
+
+	// Bridge live Registry events into WebSocket clients.
+	if s.opts.Registry != nil && s.opts.Broadcaster != nil {
+		ch, unsub := s.opts.Registry.Subscribe()
+		go func() {
+			defer unsub()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case evt, ok := <-ch:
+					if !ok {
+						return
+					}
+					s.opts.Broadcaster.Publish(EventMessage{
+						Type:      evt.Type,
+						Timestamp: evt.Timestamp.Format(time.RFC3339Nano),
+						Payload:   evt.Payload,
+					})
+				}
+			}
+		}()
+	}
+
+	go func() {
+		if err := s.server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.logger.Error("http server error", "err", err)
+		}
+	}()
+	return nil
+}
+
+func (s *httpServer) Stop(ctx context.Context) error {
+	return s.server.Shutdown(ctx)
+}
+
+func (s *httpServer) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	nodes := s.opts.Registry.ListNodes()
+	online := 0
+	for _, n := range nodes {
+		if n.Status == domain.NodeOnline {
+			online++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":       "ok",
+		"version":      version.Get(),
+		"nodes_total":  len(nodes),
+		"nodes_online": online,
+		"routes_total": len(s.opts.Coordinator.ListRoutes()),
+	})
+}
+
+func (s *httpServer) handleNodes(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	nodes := s.opts.Registry.ListNodes()
+	writeJSON(w, http.StatusOK, nodes)
+}
+
+func (s *httpServer) handleNodeByID(w http.ResponseWriter, r *http.Request) {
+	nodeID := strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/")
+	if nodeID == "" {
+		http.NotFound(w, r)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		node, ok := s.opts.Registry.GetNode(nodeID)
+		if !ok {
+			http.Error(w, "node not found", http.StatusNotFound)
+			return
+		}
+		writeJSON(w, http.StatusOK, node)
+	case http.MethodDelete:
+		node, ok := s.opts.Registry.GetNode(nodeID)
+		if !ok {
+			http.Error(w, "node not found", http.StatusNotFound)
+			return
+		}
+		if node.Status == domain.NodeOnline {
+			http.Error(w, "cannot delete online node", http.StatusConflict)
+			return
+		}
+		type deleter interface {
+			DeleteNode(ctx context.Context, nodeID string) error
+		}
+		if d, ok := s.opts.Registry.(deleter); ok {
+			if err := d.DeleteNode(r.Context(), nodeID); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		} else if s.opts.Repo != nil {
+			_ = s.opts.Repo.DeleteNode(r.Context(), nodeID)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *httpServer) handleRoutes(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, s.opts.Coordinator.ListRoutes())
+	case http.MethodPost:
+		var req struct {
+			SourceRef       string                 `json:"source_ref"`
+			SinkRef         string                 `json:"sink_ref"`
+			ModifierProfile domain.ModifierProfile `json:"modifier_profile"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		rt, err := s.opts.Coordinator.CreateRoute(r.Context(), router.CreateRouteInput{
+			SourceRef:       req.SourceRef,
+			SinkRef:         req.SinkRef,
+			ModifierProfile: req.ModifierProfile,
+		})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusCreated, rt)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *httpServer) handleSwitchRoute(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		SourceEndpointID     string                 `json:"source_endpoint_id"`
+		TargetSinkEndpointID string                 `json:"target_sink_endpoint_id"`
+		ModifierProfile      domain.ModifierProfile `json:"modifier_profile"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	rt, err := s.opts.Coordinator.SwitchHIDTarget(r.Context(), router.SwitchRouteInput{
+		SourceEndpointID: req.SourceEndpointID,
+		TargetSinkID:     req.TargetSinkEndpointID,
+		ModifierProfile:  req.ModifierProfile,
+	})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if rt == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "LOCAL"})
+		return
+	}
+	writeJSON(w, http.StatusOK, rt)
+}
+
+func (s *httpServer) handleRouteByID(w http.ResponseWriter, r *http.Request) {
+	idStr := strings.TrimPrefix(r.URL.Path, "/api/v1/routes/")
+	id, err := strconv.ParseUint(idStr, 10, 32)
+	if err != nil {
+		http.Error(w, "invalid route_id", http.StatusBadRequest)
+		return
+	}
+	if r.Method != http.MethodDelete {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := s.opts.Coordinator.DeleteRoute(r.Context(), uint32(id)); err != nil {
+		if errors.Is(err, router.ErrRouteNotFound) {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *httpServer) handleHotkeys(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		if s.opts.Repo == nil {
+			writeJSON(w, http.StatusOK, []domain.HotkeySlot{})
+			return
+		}
+		slots, err := s.opts.Repo.ListHotkeySlots(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, slots)
+	case http.MethodPut:
+		var slots []domain.HotkeySlot
+		if err := json.NewDecoder(r.Body).Decode(&slots); err != nil {
+			http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if s.opts.Repo != nil {
+			if err := s.opts.Repo.ReplaceHotkeySlots(r.Context(), slots); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		if s.opts.Dispatcher != nil {
+			for _, n := range s.opts.Registry.ListNodes() {
+				if n.Status == domain.NodeOnline {
+					_ = s.opts.Dispatcher.PushHotkeyConfig(r.Context(), n.NodeID, s.opts.EscapeHotkey, slots)
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, slots)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *httpServer) handleTokens(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		TTLSeconds int `json:"ttl_seconds"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	ttl := s.opts.TokenTTL
+	if req.TTLSeconds > 0 {
+		ttl = time.Duration(req.TTLSeconds) * time.Second
+	}
+	tok, err := s.opts.CA.CreateToken(r.Context(), ttl)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"token":      tok.Token,
+		"expires_at": tok.ExpiresAt.Format(time.RFC3339),
+		"hub_addr":   s.opts.HubAdvertise,
+	})
+}
+
+func (s *httpServer) withCORS(next http.Handler) http.Handler {
+	allowAll := len(s.opts.AllowedOrigins) == 0
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" && (allowAll || containsOrigin(s.opts.AllowedOrigins, origin)) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *httpServer) spaHandler() http.Handler {
+	if embedded, err := web.Assets(); err == nil {
+		return spaFSHandler(embedded)
+	}
+	if s.opts.WebDir != "" {
+		if info, err := os.Stat(s.opts.WebDir); err == nil && info.IsDir() {
+			return spaFSHandler(os.DirFS(s.opts.WebDir))
+		}
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"service": "antportd",
+			"status":  "api-only (build Vue frontend into web/dist or run Vite dev server)",
+			"version": version.Get(),
+		})
+	})
+}
+
+func spaFSHandler(fsys fs.FS) http.Handler {
+	fileServer := http.FileServer(http.FS(fsys))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(r.URL.Path)), "/")
+		if clean == "" {
+			clean = "index.html"
+		}
+		if _, err := fs.Stat(fsys, clean); err != nil {
+			index, rerr := fs.ReadFile(fsys, "index.html")
+			if rerr != nil {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(index)
+			return
+		}
+		fileServer.ServeHTTP(w, r)
+	})
+}
+
+func containsOrigin(allowed []string, origin string) bool {
+	for _, a := range allowed {
+		if a == "*" || strings.EqualFold(a, origin) {
+			return true
+		}
+	}
+	return false
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

@@ -1,0 +1,13 @@
+[Unit]
+Description=AntPort Control Hub (antportd)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/antportd serve --config /etc/antport/antportd.yaml
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

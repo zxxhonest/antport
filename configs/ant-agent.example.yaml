@@ -1,0 +1,25 @@
+# AntPort Unified Terminal Agent (ant-agent) Configuration Example
+node:
+  name: "My-Workstation"
+  location_tag: "Study"
+  data_dir: "./data/ant-agent"
+
+hub:
+  address: "" # Empty to auto-discover via mDNS (_antport._tcp.local.)
+  mdns_enabled: true
+
+p2p:
+  listen_addr: "0.0.0.0:29471"
+  preferred_interfaces: [] # Optional interface allowlist, e.g. ["eth0", "en0"]
+
+hid:
+  enable_source: true # Logical Worker: capture local keyboard & mouse
+  enable_sink: true   # Logical Client: inject remote keyboard & mouse
+  escape_hotkey: "RShift+RShift"
+  deadman_timeout_ms: 1500
+  state_guard_timeout_ms: 500
+  default_modifier_profile: "RAW" # RAW | MAC_SWAP_CMD_CTRL
+
+logging:
+  level: "info"
+  format: "text"

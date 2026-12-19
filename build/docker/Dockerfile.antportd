@@ -1,0 +1,25 @@
+# Stage 1: Build Vue 3 decoupled SPA frontend
+FROM node:22-alpine AS web-builder
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json* ./
+RUN npm ci || npm install
+COPY web/ ./
+RUN npm run build
+
+# Stage 2: Build Pure Go antportd with embedded WebUI
+FROM golang:1.21-alpine AS go-builder
+WORKDIR /src
+COPY go.mod go.sum* ./
+RUN go mod download || true
+COPY . .
+COPY --from=web-builder /src/web/dist ./web/dist
+RUN CGO_ENABLED=0 go build -tags embedweb -ldflags "-s -w" -o /out/antportd ./cmd/antportd
+
+# Stage 3: Minimal distroless/alpine runtime (zero third-party daemon processes)
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates tzdata
+WORKDIR /app
+COPY --from=go-builder /out/antportd /usr/local/bin/antportd
+VOLUME ["/var/lib/antportd"]
+EXPOSE 8080/tcp 29470/tcp
+ENTRYPOINT ["/usr/local/bin/antportd", "serve", "--data-dir", "/var/lib/antportd"]

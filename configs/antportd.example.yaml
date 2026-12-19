@@ -1,0 +1,23 @@
+# AntPort Control Hub (antportd) Configuration Example
+server:
+  grpc_listen: "0.0.0.0:29470"
+  http_listen: "0.0.0.0:8080"
+  data_dir: "./data/antportd"
+  web_dir: "./web/dist" # Leave empty when using embedded web build (-tags embedweb)
+
+discovery:
+  mdns_enabled: true
+  service_name: "AntPort Hub"
+
+security:
+  enrollment_token_ttl: "10m"
+  cert_validity_days: 365
+
+cors:
+  allowed_origins:
+    - "http://localhost:5173"
+    - "http://127.0.0.1:5173"
+
+logging:
+  level: "info"
+  format: "text" # text | json

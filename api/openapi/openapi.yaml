@@ -1,0 +1,89 @@
+openapi: 3.1.0
+info:
+  title: AntPort Control Hub REST API
+  version: 0.1.0
+  description: Decoupled HTTP REST & WebSocket contract between Vue 3 WebUI and antportd.
+servers:
+  - url: /api/v1
+paths:
+  /health:
+    get:
+      summary: Hub health & version status
+      responses:
+        "200":
+          description: Healthy
+  /nodes:
+    get:
+      summary: List all registered AgentNodes and their Endpoints
+      responses:
+        "200":
+          description: Array of AgentNodeDTO
+  /nodes/{node_id}:
+    get:
+      summary: Get single AgentNode details
+      parameters:
+        - name: node_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: AgentNodeDTO
+    delete:
+      summary: Revoke and remove an offline AgentNode
+      parameters:
+        - name: node_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Removed
+  /routes:
+    get:
+      summary: List active and suspended routes
+      responses:
+        "200":
+          description: Array of RouteDTO
+    post:
+      summary: Create and activate an Agent-to-Agent route
+      responses:
+        "201":
+          description: Created RouteDTO
+  /routes/{route_id}:
+    delete:
+      summary: Stop and delete a route
+      parameters:
+        - name: route_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "204":
+          description: Deleted
+  /routes/switch:
+    post:
+      summary: Atomically switch a HID source to a new sink (or LOCAL)
+      responses:
+        "200":
+          description: Updated RouteDTO
+  /hotkeys:
+    get:
+      summary: List global hotkey slot bindings
+      responses:
+        "200":
+          description: Array of HotkeySlotDTO
+    put:
+      summary: Update hotkey slot bindings and broadcast to active Agents
+      responses:
+        "200":
+          description: Saved HotkeySlotDTO list
+  /tokens:
+    post:
+      summary: Generate a one-time node enrollment token
+      responses:
+        "201":
+          description: EnrollmentTokenDTO
