@@ -41,15 +41,26 @@ function findNodePosByEndpoint(epId: string): PlacedNode | undefined {
   return placedNodes.value.find((p) => p.node_id === nodeId)
 }
 
+function deviceLabel(epId: string): string {
+  for (const n of store.nodes) {
+    const ep = (n.endpoints ?? []).find((e) => e.endpoint_id === epId)
+    if (ep) return ep.name
+  }
+  return ''
+}
+
 const edges = computed(() =>
   store.routes
     .map((r) => {
       const from = findNodePosByEndpoint(r.source_ref)
       const to = findNodePosByEndpoint(r.sink_ref)
       if (!from || !to) return null
+      const devName = deviceLabel(r.source_ref)
       return {
         route_id: r.route_id,
         epoch: r.epoch,
+        share_mode: r.share_mode ?? 'EXCLUSIVE',
+        label: `${r.share_mode === 'MIRROR' ? '复制' : '独占'} · ${devName || '#' + r.route_id}`,
         status: r.status,
         rtt_ms: r.peer_rtt_us ? (r.peer_rtt_us / 1000).toFixed(2) : null,
         x1: from.x,
@@ -68,7 +79,7 @@ const edges = computed(() =>
   <div class="card">
     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px">
       <strong>Agent-to-Agent 直连拓扑图</strong>
-      <span style="font-size: 12px; color: var(--text-muted)">实线为直连数据面，虚线为挂起路由</span>
+      <span style="font-size: 12px; color: var(--text-muted)">蓝实线：独占使用 · 绿虚线：复制共享</span>
     </div>
 
     <div v-if="placedNodes.length === 0" style="padding: 48px 0; text-align: center; color: var(--text-muted)">
@@ -79,6 +90,9 @@ const edges = computed(() =>
       <defs>
         <marker id="arrow-active" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
           <polygon points="0 0, 10 3.5, 0 7" fill="#4f8cff" />
+        </marker>
+        <marker id="arrow-mirror" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+          <polygon points="0 0, 10 3.5, 0 7" fill="#22c55e" />
         </marker>
         <marker id="arrow-idle" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
           <polygon points="0 0, 10 3.5, 0 7" fill="#475569" />
@@ -91,14 +105,14 @@ const edges = computed(() =>
           :y1="e.y1"
           :x2="e.x2"
           :y2="e.y2"
-          :stroke="e.status === 'ACTIVE' ? '#4f8cff' : '#475569'"
+          :stroke="e.status === 'ACTIVE' ? (e.share_mode === 'MIRROR' ? '#22c55e' : '#4f8cff') : '#475569'"
           :stroke-width="e.status === 'ACTIVE' ? 3 : 1.5"
-          :stroke-dasharray="e.status === 'ACTIVE' ? '' : '6 6'"
-          :marker-end="e.status === 'ACTIVE' ? 'url(#arrow-active)' : 'url(#arrow-idle)'"
+          :stroke-dasharray="e.status === 'ACTIVE' ? (e.share_mode === 'MIRROR' ? '8 4' : '') : '6 6'"
+          :marker-end="e.status === 'ACTIVE' ? (e.share_mode === 'MIRROR' ? 'url(#arrow-mirror)' : 'url(#arrow-active)') : 'url(#arrow-idle)'"
         />
-        <rect :x="e.mx - 44" :y="e.my - 12" width="88" height="22" rx="6" fill="#0b1020" stroke="#253052" />
-        <text :x="e.mx" :y="e.my + 3" text-anchor="middle" fill="#93c5fd" font-size="11">
-          #{{ e.route_id }} {{ e.rtt_ms ? e.rtt_ms + 'ms' : 'e' + e.epoch }}
+        <rect :x="e.mx - 76" :y="e.my - 12" width="152" height="22" rx="6" fill="#0b1020" stroke="#253052" />
+        <text :x="e.mx" :y="e.my + 3" text-anchor="middle" :fill="e.share_mode === 'MIRROR' ? '#86efac' : '#93c5fd'" font-size="11">
+          {{ e.label }} {{ e.rtt_ms ? e.rtt_ms + 'ms' : '' }}
         </text>
       </g>
 

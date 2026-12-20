@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted } from 'vue'
 import { RouterLink, RouterView } from 'vue-router'
+import AntLogo from '@/components/AntLogo.vue'
 import { useTopologyStore } from '@/stores/topology'
 
 const store = useTopologyStore()
@@ -19,13 +20,13 @@ onUnmounted(() => {
   <div class="antport-shell">
     <header class="antport-nav">
       <div class="brand">
-        <span class="brand-dot" />
-        <span>AntPort Console</span>
+        <AntLogo :size="26" />
+        <span>AntPort</span>
       </div>
       <nav class="nav-links">
         <RouterLink to="/">概览</RouterLink>
-        <RouterLink to="/nodes">终端与设备</RouterLink>
-        <RouterLink to="/routes">路由矩阵</RouterLink>
+        <RouterLink to="/nodes">终端与外设</RouterLink>
+        <RouterLink to="/routes">设备挂载</RouterLink>
         <RouterLink to="/settings">系统设置</RouterLink>
       </nav>
       <div class="row-actions">

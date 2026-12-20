@@ -4,7 +4,19 @@ export type LogicalRole = 'WORKER' | 'CLIENT'
 export type MediaType = 'HID' | 'AUDIO' | 'VIDEO' | 'GATT'
 export type Direction = 'SOURCE' | 'SINK'
 export type RouteStatus = 'PENDING' | 'ACTIVE' | 'SWITCHING' | 'SUSPENDED'
+export type ShareMode = 'EXCLUSIVE' | 'MIRROR'
 export type ModifierProfile = 'RAW' | 'MAC_SWAP_CMD_CTRL'
+
+export interface BTDeviceDTO {
+  mac: string
+  name: string
+  class_of_device?: number
+  category: 'keyboard' | 'mouse' | 'combo' | 'hid' | 'audio' | 'ble' | 'other'
+  connected: boolean
+  paired: boolean
+  hid_path?: string
+  endpoint_id?: string
+}
 
 export interface EndpointDTO {
   endpoint_id: string
@@ -30,6 +42,7 @@ export interface AgentNodeDTO {
   ctrl_rtt_us: number
   last_seen_at: string
   endpoints: EndpointDTO[]
+  bluetooth_devices?: BTDeviceDTO[]
 }
 
 export interface RouteDTO {
@@ -39,6 +52,7 @@ export interface RouteDTO {
   sink_ref: string
   media_type: MediaType
   forward_mode: 'DIRECT' | 'RELAY'
+  share_mode: ShareMode
   modifier_profile: ModifierProfile
   status: RouteStatus
   peer_rtt_us?: number
@@ -61,13 +75,17 @@ export interface EnrollmentTokenDTO {
 
 export interface CreateRouteRequest {
   source_ref: string
-  sink_ref: string
+  sink_ref?: string
+  target_node_id?: string
+  share_mode?: ShareMode
   modifier_profile?: ModifierProfile
 }
 
 export interface SwitchRouteRequest {
   source_endpoint_id: string
-  target_sink_endpoint_id: string
+  target_sink_endpoint_id?: string
+  target_node_id?: string
+  share_mode?: ShareMode
   modifier_profile?: ModifierProfile
 }
 

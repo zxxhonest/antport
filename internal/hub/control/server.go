@@ -150,8 +150,11 @@ func (s *hubControlServer) SendRouteCommand(ctx context.Context, cmd router.Rout
 			RouteID:         cmd.RouteID,
 			Epoch:           cmd.Epoch,
 			LocalEndpointID: cmd.LocalEndpointID,
+			SourceDeviceID:  cmd.SourceDeviceID,
+			SourceHIDPath:   cmd.SourceHIDPath,
 			MediaType:       cmd.MediaType,
 			LocalDirection:  cmd.LocalDirection,
+			ShareMode:       cmd.ShareMode,
 			PeerNodeID:      cmd.PeerNodeID,
 			PeerAddrs:       cmd.PeerAddrs,
 			PeerFingerprint: cmd.PeerFingerprint,
@@ -289,13 +292,14 @@ func (s *hubControlServer) handleControlStream(ctx context.Context, conn *tls.Co
 	}()
 
 	node := domain.AgentNode{
-		NodeID:          nodeID,
-		Name:            reg.Name,
-		OSType:          reg.OSType,
-		LocationTag:     reg.LocationTag,
-		DataPlaneAddrs:  reg.DataPlaneAddrs,
-		CertFingerprint: verifiedFP,
-		Endpoints:       reg.Endpoints,
+		NodeID:           nodeID,
+		Name:             reg.Name,
+		OSType:           reg.OSType,
+		LocationTag:      reg.LocationTag,
+		DataPlaneAddrs:   reg.DataPlaneAddrs,
+		CertFingerprint:  verifiedFP,
+		Endpoints:        reg.Endpoints,
+		BluetoothDevices: reg.BluetoothDevices,
 	}
 	if err := s.reg.RegisterAgent(ctx, node); err != nil {
 		_ = ac.send(controlwire.HubCommand{
@@ -356,6 +360,14 @@ func (s *hubControlServer) handleControlStream(ctx context.Context, conn *tls.Co
 		case controlwire.MsgEndpointSync:
 			if msg.EndpointSync != nil {
 				_ = s.reg.SyncEndpoints(ctx, nodeID, msg.EndpointSync.FullReplace, msg.EndpointSync.Upsert, msg.EndpointSync.RemoveIDs)
+				if msg.EndpointSync.HasBTDevices {
+					type btUpdater interface {
+						UpdateBluetoothDevices(ctx context.Context, nodeID string, devices []domain.BTDeviceInfo) error
+					}
+					if u, ok := s.reg.(btUpdater); ok {
+						_ = u.UpdateBluetoothDevices(ctx, nodeID, msg.EndpointSync.BluetoothDevices)
+					}
+				}
 			}
 		case controlwire.MsgHotkeySwitch:
 			if msg.HotkeySwitch != nil {

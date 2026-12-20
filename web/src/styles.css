@@ -58,14 +58,6 @@ a {
   font-size: 16px;
 }
 
-.brand-dot {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 12px var(--accent);
-}
-
 .nav-links {
   display: flex;
   gap: 6px;

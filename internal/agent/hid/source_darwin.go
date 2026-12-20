@@ -12,10 +12,12 @@ extern void goMacHIDCallback(int kind, uint32_t code, int32_t vx, int32_t vy);
 static CFRunLoopRef gRunLoop = NULL;
 static CFMachPortRef gEventTap = NULL;
 static volatile int gGrabbed = 0;
+static volatile int gSuppress = 0;
 
-static void setMacGrab(int on) {
-    gGrabbed = on;
-    CGAssociateMouseAndMouseCursorPosition(on ? false : true);
+static void setMacCaptureMode(int active, int suppress) {
+    gGrabbed = active;
+    gSuppress = (active && suppress) ? 1 : 0;
+    CGAssociateMouseAndMouseCursorPosition(gSuppress ? false : true);
 }
 
 static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *userInfo) {
@@ -28,13 +30,14 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == 0xA2A0) {
         return event;
     }
+    CGEventRef ret = gSuppress ? NULL : event;
     switch (type) {
         case kCGEventKeyDown:
             goMacHIDCallback(1, (uint32_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode), 1, 0);
-            return NULL;
+            return ret;
         case kCGEventKeyUp:
             goMacHIDCallback(1, (uint32_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode), 0, 0);
-            return NULL;
+            return ret;
         case kCGEventMouseMoved:
         case kCGEventLeftMouseDragged:
         case kCGEventRightMouseDragged:
@@ -42,20 +45,20 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
             int32_t dx = (int32_t)CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
             int32_t dy = (int32_t)CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
             if (dx != 0 || dy != 0) goMacHIDCallback(2, 0, dx, dy);
-            return NULL;
+            return ret;
         }
-        case kCGEventLeftMouseDown:  goMacHIDCallback(3, 1, 1, 0); return NULL;
-        case kCGEventLeftMouseUp:    goMacHIDCallback(3, 1, 0, 0); return NULL;
-        case kCGEventRightMouseDown: goMacHIDCallback(3, 2, 1, 0); return NULL;
-        case kCGEventRightMouseUp:   goMacHIDCallback(3, 2, 0, 0); return NULL;
-        case kCGEventOtherMouseDown: goMacHIDCallback(3, 3, 1, 0); return NULL;
-        case kCGEventOtherMouseUp:   goMacHIDCallback(3, 3, 0, 0); return NULL;
+        case kCGEventLeftMouseDown:  goMacHIDCallback(3, 1, 1, 0); return ret;
+        case kCGEventLeftMouseUp:    goMacHIDCallback(3, 1, 0, 0); return ret;
+        case kCGEventRightMouseDown: goMacHIDCallback(3, 2, 1, 0); return ret;
+        case kCGEventRightMouseUp:   goMacHIDCallback(3, 2, 0, 0); return ret;
+        case kCGEventOtherMouseDown: goMacHIDCallback(3, 3, 1, 0); return ret;
+        case kCGEventOtherMouseUp:   goMacHIDCallback(3, 3, 0, 0); return ret;
         case kCGEventScrollWheel: {
             int32_t vy = (int32_t)CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1);
             int32_t vx = (int32_t)CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2);
             if (vy != 0) goMacHIDCallback(4, 0, vy, 0);
             if (vx != 0) goMacHIDCallback(5, 0, vx, 0);
-            return NULL;
+            return ret;
         }
         default:
             return event;
@@ -127,11 +130,18 @@ func NewPlatformSource() (Source, error) {
 func (s *macCGEventSource) Descriptor() DeviceDescriptor { return s.desc }
 
 func (s *macCGEventSource) Grab(exclusive bool) error {
-	if exclusive {
-		C.setMacGrab(1)
-	} else {
-		C.setMacGrab(0)
+	return s.SetCaptureMode(exclusive, exclusive)
+}
+
+func (s *macCGEventSource) SetCaptureMode(active bool, suppressLocal bool) error {
+	a, sup := C.int(0), C.int(0)
+	if active {
+		a = 1
 	}
+	if active && suppressLocal {
+		sup = 1
+	}
+	C.setMacCaptureMode(a, sup)
 	return nil
 }
 

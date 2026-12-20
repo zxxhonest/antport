@@ -73,13 +73,14 @@ type AgentMessage struct {
 }
 
 type RegisterAgentPayload struct {
-	NodeID          string            `json:"node_id"`
-	Name            string            `json:"name"`
-	OSType          domain.OSType     `json:"os_type"`
-	LocationTag     string            `json:"location_tag"`
-	DataPlaneAddrs  []string          `json:"data_plane_addrs"`
-	CertFingerprint string            `json:"cert_fingerprint"`
-	Endpoints       []domain.Endpoint `json:"endpoints"`
+	NodeID           string                `json:"node_id"`
+	Name             string                `json:"name"`
+	OSType           domain.OSType         `json:"os_type"`
+	LocationTag      string                `json:"location_tag"`
+	DataPlaneAddrs   []string              `json:"data_plane_addrs"`
+	CertFingerprint  string                `json:"cert_fingerprint"`
+	Endpoints        []domain.Endpoint     `json:"endpoints"`
+	BluetoothDevices []domain.BTDeviceInfo `json:"bluetooth_devices,omitempty"`
 }
 
 type HeartbeatPayload struct {
@@ -89,9 +90,11 @@ type HeartbeatPayload struct {
 }
 
 type EndpointSyncPayload struct {
-	FullReplace bool              `json:"full_replace"`
-	Upsert      []domain.Endpoint `json:"upsert,omitempty"`
-	RemoveIDs   []string          `json:"remove_ids,omitempty"`
+	FullReplace      bool                  `json:"full_replace"`
+	Upsert           []domain.Endpoint     `json:"upsert,omitempty"`
+	RemoveIDs        []string              `json:"remove_ids,omitempty"`
+	BluetoothDevices []domain.BTDeviceInfo `json:"bluetooth_devices,omitempty"`
+	HasBTDevices     bool                  `json:"has_bt_devices,omitempty"`
 }
 
 type HotkeySwitchPayload struct {
@@ -135,8 +138,11 @@ type RouteDirectivePayload struct {
 	RouteID         uint32                 `json:"route_id"`
 	Epoch           uint16                 `json:"epoch"`
 	LocalEndpointID string                 `json:"local_endpoint_id"`
+	SourceDeviceID  string                 `json:"source_device_id,omitempty"`
+	SourceHIDPath   string                 `json:"source_hid_path,omitempty"`
 	MediaType       domain.MediaType       `json:"media_type"`
 	LocalDirection  domain.Direction       `json:"local_direction"`
+	ShareMode       domain.ShareMode       `json:"share_mode"`
 	PeerNodeID      string                 `json:"peer_node_id"`
 	PeerAddrs       []string               `json:"peer_addrs"`
 	PeerFingerprint string                 `json:"peer_cert_fingerprint"`

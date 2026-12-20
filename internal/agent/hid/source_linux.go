@@ -47,18 +47,21 @@ type linuxInputEvent struct {
 }
 
 type linuxEvdevSource struct {
-	mu      sync.Mutex
-	files   []*os.File
-	grabbed atomic.Bool
-	mapper  *keymap.TableMapper
-	desc    DeviceDescriptor
-	closed  atomic.Bool
+	mu            sync.Mutex
+	files         []*os.File
+	filesByPath   map[string]*os.File
+	grabbed       atomic.Bool
+	suppressLocal atomic.Bool
+	mapper        *keymap.TableMapper
+	desc          DeviceDescriptor
+	closed        atomic.Bool
 }
 
 // NewPlatformSource creates the Pure Go Linux evdev + EVIOCGRAB HIDSource.
 func NewPlatformSource() (Source, error) {
 	return &linuxEvdevSource{
-		mapper: keymap.NewLinuxMapper(),
+		filesByPath: make(map[string]*os.File),
+		mapper:      keymap.NewLinuxMapper(),
 		desc: DeviceDescriptor{
 			LocalID:   "hid0",
 			DeviceID:  "linux-evdev-hid0",
@@ -71,11 +74,16 @@ func NewPlatformSource() (Source, error) {
 func (s *linuxEvdevSource) Descriptor() DeviceDescriptor { return s.desc }
 
 func (s *linuxEvdevSource) Grab(exclusive bool) error {
-	s.grabbed.Store(exclusive)
+	return s.SetCaptureMode(exclusive, exclusive)
+}
+
+func (s *linuxEvdevSource) SetCaptureMode(active bool, suppressLocal bool) error {
+	s.grabbed.Store(active)
+	s.suppressLocal.Store(active && suppressLocal)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	val := uintptr(0)
-	if exclusive {
+	if active && suppressLocal {
 		val = 1
 	}
 	var firstErr error
@@ -86,6 +94,26 @@ func (s *linuxEvdevSource) Grab(exclusive bool) error {
 		}
 	}
 	return firstErr
+}
+
+// SetDeviceGrab selectively sets EVIOCGRAB on a single /dev/input/eventX device path.
+func (s *linuxEvdevSource) SetDeviceGrab(devicePath string, active bool, suppressLocal bool) error {
+	s.grabbed.Store(active)
+	s.mu.Lock()
+	f, ok := s.filesByPath[devicePath]
+	s.mu.Unlock()
+	if !ok {
+		return s.SetCaptureMode(active, suppressLocal)
+	}
+	val := uintptr(0)
+	if active && suppressLocal {
+		val = 1
+	}
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), ioctlEVIOCGRAB, val)
+	if errno != 0 {
+		return errno
+	}
+	return nil
 }
 
 func (s *linuxEvdevSource) Events(ctx context.Context, out chan<- protocol.HIDEvent) error {
@@ -109,7 +137,8 @@ func (s *linuxEvdevSource) Events(ctx context.Context, out chan<- protocol.HIDEv
 			continue
 		}
 		s.files = append(s.files, f)
-		if s.grabbed.Load() {
+		s.filesByPath[path] = f
+		if s.grabbed.Load() && s.suppressLocal.Load() {
 			_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), ioctlEVIOCGRAB, 1)
 		}
 	}

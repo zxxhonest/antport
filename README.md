@@ -1,4 +1,4 @@
-# AntPort
+# <img src="./web/public/ant.svg" width="28" height="28" align="absmiddle" alt="AntPort" /> AntPort
 
 > *We don't make devices. Our ants port them everywhere.*
 

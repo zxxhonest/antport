@@ -13,8 +13,11 @@ type RouteDirective struct {
 	RouteID         uint32
 	Epoch           uint16
 	LocalEndpointID string
+	SourceDeviceID  string
+	SourceHIDPath   string
 	MediaType       domain.MediaType
 	LocalDirection  domain.Direction
+	ShareMode       domain.ShareMode
 	Peer            p2p.PeerEndpoint
 	SessionToken    []byte
 	ModifierProfile domain.ModifierProfile

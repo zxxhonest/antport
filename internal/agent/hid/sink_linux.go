@@ -53,11 +53,11 @@ func NewPlatformSink() (Sink, error) {
 	}
 	fd := f.Fd()
 
-	// Enable EV_KEY and EV_REL.
-	for _, ev := range []uintptr{0x01, 0x02} {
+	// Enable EV_KEY (0x01), EV_REL (0x02), and EV_REP (0x14) for native kernel key auto-repeat.
+	for _, ev := range []uintptr{0x01, 0x02, 0x14} {
 		if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, uiSetEvBit, ev); errno != 0 {
 			_ = f.Close()
-			return nil, fmt.Errorf("hid(linux): UI_SET_EVBIT: %w", errno)
+			return nil, fmt.Errorf("hid(linux): UI_SET_EVBIT(0x%x): %w", ev, errno)
 		}
 	}
 	// Enable keyboard keys 1..248 and mouse buttons.
@@ -106,6 +106,11 @@ func (s *linuxUinputSink) Inject(ev protocol.HIDEvent) error {
 	}
 	switch ev.Kind {
 	case protocol.HIDKindKey:
+		// Ignore synthetic auto-repeat frames (ValueX==2) because EV_REP makes the Linux
+		// kernel emit native smooth repeats between KeyDown(1) and KeyUp(0) with zero double-repeat.
+		if ev.ValueX == 2 {
+			return nil
+		}
 		code, ok := s.mapper.FromCanonical(ev.UsagePage, ev.UsageID, domain.ModifierRaw)
 		if !ok {
 			return nil

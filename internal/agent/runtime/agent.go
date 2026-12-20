@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"antport/internal/agent/bluetooth"
 	"antport/internal/agent/hid"
 	"antport/internal/agent/hid/keymap"
 	"antport/internal/config"
@@ -143,13 +144,14 @@ func (c *mTLSControlClient) Register(ctx context.Context, node domain.AgentNode)
 	return c.writeMsg(controlwire.AgentMessage{
 		Type: controlwire.MsgRegisterAgent,
 		Register: &controlwire.RegisterAgentPayload{
-			NodeID:          node.NodeID,
-			Name:            node.Name,
-			OSType:          node.OSType,
-			LocationTag:     node.LocationTag,
-			DataPlaneAddrs:  node.DataPlaneAddrs,
-			CertFingerprint: node.CertFingerprint,
-			Endpoints:       node.Endpoints,
+			NodeID:           node.NodeID,
+			Name:             node.Name,
+			OSType:           node.OSType,
+			LocationTag:      node.LocationTag,
+			DataPlaneAddrs:   node.DataPlaneAddrs,
+			CertFingerprint:  node.CertFingerprint,
+			Endpoints:        node.Endpoints,
+			BluetoothDevices: node.BluetoothDevices,
 		},
 	})
 }
@@ -173,6 +175,20 @@ func (c *mTLSControlClient) SyncEndpoints(ctx context.Context, fullReplace bool,
 			FullReplace: fullReplace,
 			Upsert:      upsert,
 			RemoveIDs:   removeIDs,
+		},
+	})
+}
+
+func (c *mTLSControlClient) SyncEndpointsWithBT(ctx context.Context, fullReplace bool, upsert []domain.Endpoint, removeIDs []string, btDevices []domain.BTDeviceInfo) error {
+	_ = ctx
+	return c.writeMsg(controlwire.AgentMessage{
+		Type: controlwire.MsgEndpointSync,
+		EndpointSync: &controlwire.EndpointSyncPayload{
+			FullReplace:      fullReplace,
+			Upsert:           upsert,
+			RemoveIDs:        removeIDs,
+			BluetoothDevices: btDevices,
+			HasBTDevices:     true,
 		},
 	})
 }
@@ -236,8 +252,11 @@ func (c *mTLSControlClient) readLoop(ctx context.Context, conn *tls.Conn) {
 				RouteID:         d.RouteID,
 				Epoch:           d.Epoch,
 				LocalEndpointID: d.LocalEndpointID,
+				SourceDeviceID:  d.SourceDeviceID,
+				SourceHIDPath:   d.SourceHIDPath,
 				MediaType:       d.MediaType,
 				LocalDirection:  d.LocalDirection,
+				ShareMode:       d.ShareMode,
 				Peer: p2p.PeerEndpoint{
 					NodeID:          d.PeerNodeID,
 					Addrs:           d.PeerAddrs,
@@ -288,13 +307,16 @@ type AgentOptions struct {
 }
 
 type outboundRoute struct {
-	routeID      uint32
-	epoch        uint16
-	endpointID   string
-	session      p2p.PeerSession
-	sessionToken []byte
-	seq          atomic.Uint32
-	lastPongNano atomic.Int64
+	routeID       uint32
+	epoch         uint16
+	endpointID    string
+	deviceID      string
+	hidPath       string
+	shareMode     domain.ShareMode
+	session       p2p.PeerSession
+	sessionToken  []byte
+	seq           atomic.Uint32
+	lastPongNano  atomic.Int64
 }
 
 type inboundRoute struct {
@@ -305,17 +327,20 @@ type inboundRoute struct {
 }
 
 type unifiedRuntime struct {
-	opts       AgentOptions
-	logger     *slog.Logger
-	hotkey     hid.HotkeyInterceptor
-	stateGuard hid.StateGuard
-	endpoints  []domain.Endpoint
+	opts          AgentOptions
+	logger        *slog.Logger
+	hotkey        hid.HotkeyInterceptor
+	stateGuard    hid.StateGuard
+	baseEndpoints []domain.Endpoint
 
-	mu          sync.RWMutex
-	activeOut   *outboundRoute
-	activeIn    map[uint32]*inboundRoute
-	srcEventCh  chan protocol.HIDEvent
-	stopCancel  context.CancelFunc
+	mu         sync.RWMutex
+	btDevices  []domain.BTDeviceInfo
+	btEPs      []domain.Endpoint
+	btSig      string
+	activeOut  map[uint32]*outboundRoute
+	activeIn   map[uint32]*inboundRoute
+	srcEventCh chan protocol.HIDEvent
+	stopCancel context.CancelFunc
 }
 
 // NewRuntime builds a unified ant-agent Runtime hosting both logical Worker and logical Client.
@@ -363,20 +388,79 @@ func NewRuntime(opts AgentOptions) Runtime {
 	}
 
 	return &unifiedRuntime{
-		opts:       opts,
-		logger:     opts.Logger,
-		hotkey:     hk,
-		stateGuard: guard,
-		endpoints:  eps,
-		activeIn:   make(map[uint32]*inboundRoute),
-		srcEventCh: make(chan protocol.HIDEvent, 256),
+		opts:          opts,
+		logger:        opts.Logger,
+		hotkey:        hk,
+		stateGuard:    guard,
+		baseEndpoints: eps,
+		activeOut:     make(map[uint32]*outboundRoute),
+		activeIn:      make(map[uint32]*inboundRoute),
+		srcEventCh:    make(chan protocol.HIDEvent, 256),
 	}
 }
 
 func (r *unifiedRuntime) LocalEndpoints() []domain.Endpoint {
-	out := make([]domain.Endpoint, len(r.endpoints))
-	copy(out, r.endpoints)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]domain.Endpoint, 0, len(r.baseEndpoints)+len(r.btEPs))
+	out = append(out, r.baseEndpoints...)
+	out = append(out, r.btEPs...)
 	return out
+}
+
+func (r *unifiedRuntime) scanBluetoothOnce() (changed bool, devs []domain.BTDeviceInfo, eps []domain.Endpoint) {
+	if r.opts.Config.MockHID {
+		return false, nil, nil
+	}
+	rawDevs, err := bluetooth.ScanConnectedDevices()
+	if err != nil {
+		return false, nil, nil
+	}
+	enriched, btEPs := bluetooth.BuildEndpointsForBT(r.opts.Identity.NodeID, rawDevs)
+	sig := btSignature(enriched)
+
+	r.mu.Lock()
+	changed = sig != r.btSig
+	if changed {
+		r.btSig = sig
+		r.btDevices = enriched
+		r.btEPs = btEPs
+	}
+	r.mu.Unlock()
+	return changed, enriched, btEPs
+}
+
+func btSignature(devs []domain.BTDeviceInfo) string {
+	var b string
+	for _, d := range devs {
+		b += fmt.Sprintf("%s|%s|%s|%v|%s;", d.MAC, d.Name, d.Category, d.Connected, d.HIDPath)
+	}
+	return b
+}
+
+func (r *unifiedRuntime) btScanLoop(ctx context.Context) {
+	if r.opts.Config.MockHID {
+		return
+	}
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			changed, devs, _ := r.scanBluetoothOnce()
+			if !changed {
+				continue
+			}
+			r.logger.Info("bluetooth device list changed", "connected_count", len(devs))
+			if cc, ok := r.opts.Control.(*mTLSControlClient); ok {
+				_ = cc.SyncEndpointsWithBT(ctx, true, r.LocalEndpoints(), nil, devs)
+			} else {
+				_ = r.opts.Control.SyncEndpoints(ctx, true, r.LocalEndpoints(), nil)
+			}
+		}
+	}
 }
 
 func (r *unifiedRuntime) Start(ctx context.Context) error {
@@ -404,19 +488,29 @@ func (r *unifiedRuntime) Start(ctx context.Context) error {
 	// Start Dead-Man Switch watchdog (auto-ungrab if peer stops responding; auto-release if sink stream stalls).
 	go r.watchdogLoop(runCtx)
 
+	// Initial Bluetooth connected-device scan before registering with antportd.
+	_, initialBT, _ := r.scanBluetoothOnce()
+	if len(initialBT) > 0 {
+		r.logger.Info("discovered connected bluetooth devices", "count", len(initialBT))
+	}
+
 	// Connect to antportd Hub control plane.
 	if err := r.opts.Control.Connect(runCtx, r.opts.Config.HubAddress); err != nil {
 		r.logger.Error("initial hub connect failed", "hub", r.opts.Config.HubAddress, "err", err)
 		return err
 	}
+	r.mu.RLock()
+	btSnapshot := append([]domain.BTDeviceInfo(nil), r.btDevices...)
+	r.mu.RUnlock()
 	node := domain.AgentNode{
-		NodeID:          r.opts.Identity.NodeID,
-		Name:            r.opts.Config.NodeName,
-		OSType:          domain.OSType(runtime.GOOS),
-		LocationTag:     r.opts.Config.LocationTag,
-		DataPlaneAddrs:  addrs,
-		CertFingerprint: r.opts.Identity.CertFingerprint,
-		Endpoints:       r.LocalEndpoints(),
+		NodeID:           r.opts.Identity.NodeID,
+		Name:             r.opts.Config.NodeName,
+		OSType:           domain.OSType(runtime.GOOS),
+		LocationTag:      r.opts.Config.LocationTag,
+		DataPlaneAddrs:   addrs,
+		CertFingerprint:  r.opts.Identity.CertFingerprint,
+		Endpoints:        r.LocalEndpoints(),
+		BluetoothDevices: btSnapshot,
 	}
 	if err := r.opts.Control.Register(runCtx, node); err != nil {
 		return err
@@ -424,6 +518,7 @@ func (r *unifiedRuntime) Start(ctx context.Context) error {
 
 	go r.directiveLoop(runCtx)
 	go r.heartbeatLoop(runCtx)
+	go r.btScanLoop(runCtx)
 	return nil
 }
 
@@ -489,7 +584,6 @@ func (r *unifiedRuntime) applySourceDirective(ctx context.Context, d RouteDirect
 			_ = r.opts.Control.SendRouteAck(ctx, d.RouteID, d.Epoch, false, "", 0, err.Error())
 			return err
 		}
-		// Authenticate this route over the reliable A2A stream before grabbing local input.
 		if err := sess.SendReliable(ctx, protocol.Header{
 			Type:        protocol.FrameTypeCtrl,
 			Flags:       protocol.FlagDiscontinuity,
@@ -502,41 +596,109 @@ func (r *unifiedRuntime) applySourceDirective(ctx context.Context, d RouteDirect
 			return err
 		}
 
+		mode := d.ShareMode
+		if mode != domain.ShareMirror && mode != domain.ShareExclusive {
+			mode = domain.ShareExclusive
+		}
+
 		ob := &outboundRoute{
 			routeID:      d.RouteID,
 			epoch:        d.Epoch,
 			endpointID:   d.LocalEndpointID,
+			deviceID:     d.SourceDeviceID,
+			hidPath:      d.SourceHIDPath,
+			shareMode:    mode,
 			session:      sess,
 			sessionToken: d.SessionToken,
 		}
 		ob.lastPongNano.Store(time.Now().UnixNano())
 
 		r.mu.Lock()
-		r.activeOut = ob
+		r.activeOut[d.RouteID] = ob
 		r.mu.Unlock()
 
-		if err := r.opts.HIDSource.Grab(true); err != nil {
-			r.logger.Warn("HIDSource.Grab(true) returned error", "err", err)
-		}
+		r.reconcileCaptureMode()
+		r.logger.Info("local HID route started", "route_id", d.RouteID, "epoch", d.Epoch, "mode", mode, "device", d.SourceDeviceID, "peer_addr", sess.RemoteAddr())
 		_ = r.opts.Control.SendRouteAck(ctx, d.RouteID, d.Epoch, true, sess.RemoteAddr(), int32(sess.RTT().Microseconds()), "")
 		return nil
 
 	case "STOP":
-		r.releaseLocalSource("hub STOP directive")
+		r.releaseOutboundRoute(d.RouteID, "hub STOP directive")
 		return nil
 	}
 	return nil
 }
 
-func (r *unifiedRuntime) releaseLocalSource(reason string) {
-	r.mu.Lock()
-	ob := r.activeOut
-	r.activeOut = nil
-	r.mu.Unlock()
-
-	if r.opts.HIDSource != nil {
-		_ = r.opts.HIDSource.Grab(false)
+func (r *unifiedRuntime) reconcileCaptureMode() {
+	if r.opts.HIDSource == nil {
+		return
 	}
+	r.mu.RLock()
+	active := len(r.activeOut) > 0
+	suppressAny := false
+	targets := make([]hid.CaptureTarget, 0, len(r.activeOut))
+	deviceModes := make(map[string]bool) // hidPath -> suppressLocal
+	for _, ob := range r.activeOut {
+		sup := ob.shareMode == domain.ShareExclusive
+		if sup {
+			suppressAny = true
+		}
+		targets = append(targets, hid.CaptureTarget{
+			RouteID:       ob.routeID,
+			DeviceID:      ob.deviceID,
+			HIDPath:       ob.hidPath,
+			SuppressLocal: sup,
+		})
+		if ob.hidPath != "" {
+			deviceModes[ob.hidPath] = deviceModes[ob.hidPath] || sup
+		}
+	}
+	r.mu.RUnlock()
+
+	if rs, ok := r.opts.HIDSource.(hid.RouteScopedSource); ok {
+		if err := rs.SetCaptureTargets(targets); err != nil {
+			r.logger.Warn("SetCaptureTargets failed", "err", err)
+		}
+		return
+	}
+
+	if !active {
+		if m, ok := r.opts.HIDSource.(hid.ModeAwareSource); ok {
+			_ = m.SetCaptureMode(false, false)
+		} else {
+			_ = r.opts.HIDSource.Grab(false)
+		}
+		return
+	}
+
+	if scoped, ok := r.opts.HIDSource.(hid.DeviceScopedSource); ok && len(deviceModes) > 0 {
+		for path, sup := range deviceModes {
+			if err := scoped.SetDeviceGrab(path, true, sup); err != nil {
+				r.logger.Warn("SetDeviceGrab failed", "path", path, "err", err)
+			}
+		}
+		return
+	}
+
+	if m, ok := r.opts.HIDSource.(hid.ModeAwareSource); ok {
+		if err := m.SetCaptureMode(true, suppressAny); err != nil {
+			r.logger.Warn("SetCaptureMode failed", "err", err)
+		}
+	} else {
+		if err := r.opts.HIDSource.Grab(suppressAny); err != nil {
+			r.logger.Warn("HIDSource.Grab failed", "err", err)
+		}
+	}
+}
+
+func (r *unifiedRuntime) releaseOutboundRoute(routeID uint32, reason string) {
+	r.mu.Lock()
+	ob, ok := r.activeOut[routeID]
+	if ok {
+		delete(r.activeOut, routeID)
+	}
+	r.mu.Unlock()
+	r.reconcileCaptureMode()
 	if ob != nil && ob.session != nil {
 		seq := ob.seq.Add(1)
 		_ = ob.session.SendReliable(context.Background(), protocol.Header{
@@ -548,6 +710,32 @@ func (r *unifiedRuntime) releaseLocalSource(reason string) {
 			SubType:     protocol.CtrlSubTypeReleaseAll,
 			TimestampUS: uint64(time.Now().UnixMicro()),
 		}, nil)
+		r.logger.Info("released outbound HID route", "route_id", ob.routeID, "reason", reason)
+	}
+}
+
+func (r *unifiedRuntime) releaseLocalSource(reason string) {
+	r.mu.Lock()
+	obs := make([]*outboundRoute, 0, len(r.activeOut))
+	for id, ob := range r.activeOut {
+		obs = append(obs, ob)
+		delete(r.activeOut, id)
+	}
+	r.mu.Unlock()
+	r.reconcileCaptureMode()
+	for _, ob := range obs {
+		if ob.session != nil {
+			seq := ob.seq.Add(1)
+			_ = ob.session.SendReliable(context.Background(), protocol.Header{
+				Type:        protocol.FrameTypeCtrl,
+				Flags:       protocol.FlagReleaseAll | protocol.FlagEndOfStream,
+				Epoch:       ob.epoch,
+				RouteID:     ob.routeID,
+				Seq:         seq,
+				SubType:     protocol.CtrlSubTypeReleaseAll,
+				TimestampUS: uint64(time.Now().UnixMicro()),
+			}, nil)
+		}
 		r.logger.Info("released local HID grab", "route_id", ob.routeID, "reason", reason)
 	}
 }
@@ -561,43 +749,66 @@ func (r *unifiedRuntime) outboundForwardLoop(ctx context.Context) {
 		case ev := <-r.srcEventCh:
 			if action, consumed := r.hotkey.Inspect(ev); consumed && action != nil {
 				r.mu.RLock()
-				ob := r.activeOut
+				var firstEP string
+				for _, ob := range r.activeOut {
+					firstEP = ob.endpointID
+					break
+				}
 				r.mu.RUnlock()
 				if action.Kind == "ESCAPE_LOCAL" {
 					r.releaseLocalSource("local escape hotkey")
-					if ob != nil {
-						_ = r.opts.Control.SendHotkeySwitch(ctx, ob.endpointID, "LOCAL")
+					if firstEP != "" {
+						_ = r.opts.Control.SendHotkeySwitch(ctx, firstEP, "LOCAL")
 					}
-				} else if action.Kind == "SWITCH_SLOT" && ob != nil {
-					_ = r.opts.Control.SendHotkeySwitch(ctx, ob.endpointID, action.Slot)
+				} else if action.Kind == "SWITCH_SLOT" && firstEP != "" {
+					_ = r.opts.Control.SendHotkeySwitch(ctx, firstEP, action.Slot)
 				}
 				continue
 			}
 
 			r.mu.RLock()
-			ob := r.activeOut
-			r.mu.RUnlock()
-			if ob == nil || ob.session == nil {
+			if len(r.activeOut) == 0 {
+				r.mu.RUnlock()
 				continue
 			}
+			targets := make([]*outboundRoute, 0, len(r.activeOut))
+			for _, ob := range r.activeOut {
+				targets = append(targets, ob)
+			}
+			r.mu.RUnlock()
+
 			if err := ev.Encode(payloadBuf[:]); err != nil {
 				continue
 			}
-			hdr := protocol.Header{
-				Type:        protocol.FrameTypeHID,
-				Epoch:       ob.epoch,
-				RouteID:     ob.routeID,
-				Seq:         ob.seq.Add(1),
-				TimestampUS: uint64(time.Now().UnixMicro()),
-			}
-			var err error
-			if ev.RequiresReliableStream() {
-				err = ob.session.SendReliable(ctx, hdr, payloadBuf[:])
-			} else {
-				err = ob.session.SendDatagram(hdr, payloadBuf[:])
-			}
-			if err != nil {
-				r.releaseLocalSource("peer send error: " + err.Error())
+			ts := uint64(time.Now().UnixMicro())
+			// Deduplicate per target peer so mounting both a BT keyboard and a BT mouse
+			// from the same source host to the same target host never double-injects events.
+			sentPeers := make(map[string]struct{}, len(targets))
+			for _, ob := range targets {
+				if ob.session == nil {
+					continue
+				}
+				peerID := ob.session.PeerNodeID()
+				if _, dup := sentPeers[peerID]; dup {
+					continue
+				}
+				sentPeers[peerID] = struct{}{}
+				hdr := protocol.Header{
+					Type:        protocol.FrameTypeHID,
+					Epoch:       ob.epoch,
+					RouteID:     ob.routeID,
+					Seq:         ob.seq.Add(1),
+					TimestampUS: ts,
+				}
+				var err error
+				if ev.RequiresReliableStream() {
+					err = ob.session.SendReliable(ctx, hdr, payloadBuf[:])
+				} else {
+					err = ob.session.SendDatagram(hdr, payloadBuf[:])
+				}
+				if err != nil {
+					r.releaseOutboundRoute(ob.routeID, "peer send error: "+err.Error())
+				}
 			}
 		}
 	}
@@ -608,8 +819,8 @@ func (r *unifiedRuntime) handleIncomingFrame(ctx context.Context, peerNodeID str
 	_ = peerNodeID
 	if hdr.Type == protocol.FrameTypeCtrl && hdr.SubType == protocol.CtrlSubTypePong {
 		r.mu.RLock()
-		if r.activeOut != nil && r.activeOut.routeID == hdr.RouteID {
-			r.activeOut.lastPongNano.Store(time.Now().UnixNano())
+		if ob, ok := r.activeOut[hdr.RouteID]; ok {
+			ob.lastPongNano.Store(time.Now().UnixNano())
 		}
 		r.mu.RUnlock()
 		return
@@ -676,11 +887,12 @@ func (r *unifiedRuntime) heartbeatLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			r.mu.RLock()
-			activeCount := int32(len(r.activeIn))
-			rtts := make(map[uint32]int32)
-			if r.activeOut != nil && r.activeOut.session != nil {
-				activeCount++
-				rtts[r.activeOut.routeID] = int32(r.activeOut.session.RTT().Microseconds())
+			activeCount := int32(len(r.activeIn) + len(r.activeOut))
+			rtts := make(map[uint32]int32, len(r.activeOut))
+			for id, ob := range r.activeOut {
+				if ob.session != nil {
+					rtts[id] = int32(ob.session.RTT().Microseconds())
+				}
 			}
 			r.mu.RUnlock()
 			_ = cc.SendHeartbeat(activeCount, rtts)
@@ -701,9 +913,15 @@ func (r *unifiedRuntime) watchdogLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			r.mu.RLock()
-			ob := r.activeOut
+			obs := make([]*outboundRoute, 0, len(r.activeOut))
+			for _, ob := range r.activeOut {
+				obs = append(obs, ob)
+			}
 			r.mu.RUnlock()
-			if ob != nil && ob.session != nil {
+			for _, ob := range obs {
+				if ob.session == nil {
+					continue
+				}
 				_ = ob.session.SendReliable(ctx, protocol.Header{
 					Type:        protocol.FrameTypeCtrl,
 					Epoch:       ob.epoch,
@@ -713,7 +931,7 @@ func (r *unifiedRuntime) watchdogLoop(ctx context.Context) {
 				}, nil)
 				lastPong := time.Unix(0, ob.lastPongNano.Load())
 				if time.Since(lastPong) > deadman {
-					r.releaseLocalSource("dead-man switch timeout (peer unresponsive)")
+					r.releaseOutboundRoute(ob.routeID, "dead-man switch timeout (peer unresponsive)")
 				}
 			}
 		}

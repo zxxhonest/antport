@@ -13,8 +13,11 @@ type RouteCommand struct {
 	RouteID         uint32
 	Epoch           uint16
 	LocalEndpointID string
+	SourceDeviceID  string
+	SourceHIDPath   string
 	MediaType       domain.MediaType
 	LocalDirection  domain.Direction
+	ShareMode       domain.ShareMode
 	PeerNodeID      string
 	PeerAddrs       []string
 	PeerFingerprint string
@@ -28,17 +31,23 @@ type CommandDispatcher interface {
 	PushHotkeyConfig(ctx context.Context, nodeID string, escapeHotkey string, slots []domain.HotkeySlot) error
 }
 
-// CreateRouteInput requests a new directed A2A route.
+// CreateRouteInput requests a new directed A2A device attachment.
+// Callers may specify TargetNodeID (preferred device-centric model) and leave SinkRef empty;
+// the Coordinator automatically picks the matching local consumer endpoint for the device's MediaType.
 type CreateRouteInput struct {
 	SourceRef       string
 	SinkRef         string
+	TargetNodeID    string
+	ShareMode       domain.ShareMode
 	ModifierProfile domain.ModifierProfile
 }
 
-// SwitchRouteInput atomically moves an active HID source to another sink (or empty/LOCAL to release).
+// SwitchRouteInput atomically moves an active HID source to another node/sink (or empty/LOCAL to release).
 type SwitchRouteInput struct {
 	SourceEndpointID string
 	TargetSinkID     string
+	TargetNodeID     string
+	ShareMode        domain.ShareMode
 	ModifierProfile  domain.ModifierProfile
 }
 

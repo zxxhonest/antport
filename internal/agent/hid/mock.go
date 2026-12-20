@@ -9,10 +9,11 @@ import (
 
 // MockSource is a safe in-memory HIDSource used for E2E tests and --mock-hid runs.
 type MockSource struct {
-	mu      sync.Mutex
-	grabbed bool
-	ch      chan protocol.HIDEvent
-	desc    DeviceDescriptor
+	mu            sync.Mutex
+	grabbed       bool
+	suppressLocal bool
+	ch            chan protocol.HIDEvent
+	desc          DeviceDescriptor
 }
 
 func NewMockSource(localID string) *MockSource {
@@ -30,10 +31,21 @@ func NewMockSource(localID string) *MockSource {
 func (m *MockSource) Descriptor() DeviceDescriptor { return m.desc }
 
 func (m *MockSource) Grab(exclusive bool) error {
+	return m.SetCaptureMode(exclusive, exclusive)
+}
+
+func (m *MockSource) SetCaptureMode(active bool, suppressLocal bool) error {
 	m.mu.Lock()
-	m.grabbed = exclusive
+	m.grabbed = active
+	m.suppressLocal = active && suppressLocal
 	m.mu.Unlock()
 	return nil
+}
+
+func (m *MockSource) IsSuppressingLocal() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.suppressLocal
 }
 
 func (m *MockSource) IsGrabbed() bool {

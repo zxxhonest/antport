@@ -149,7 +149,9 @@ func (t *a2aTransport) AdvertisedAddrs() []string {
 			switch {
 			case strings.Contains(name, "vethernet") || strings.Contains(name, "wsl") || strings.Contains(name, "hyper-v") ||
 				strings.Contains(name, "vmware") || strings.Contains(name, "virtualbox") ||
-				strings.Contains(name, "docker") || strings.Contains(name, "br-") || strings.Contains(name, "veth"):
+				strings.Contains(name, "docker") || strings.Contains(name, "br-") || strings.Contains(name, "veth") ||
+				strings.Contains(name, "tailscale") || strings.Contains(name, "tun") || strings.Contains(name, "tap") ||
+				strings.Contains(name, "wg") || strings.Contains(name, "utun") || strings.Contains(name, "zerotier"):
 				score = 50
 			case strings.Contains(name, "eth") || strings.Contains(name, "en") || strings.Contains(name, "ethernet"):
 				score = 1
@@ -169,7 +171,12 @@ func (t *a2aTransport) AdvertisedAddrs() []string {
 				if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
 					continue
 				}
-				cands = append(cands, candidate{ip: ip4.String(), score: score})
+				ipScore := score
+				// Deprioritize RFC6598 CGNAT / Tailscale 100.64.0.0/10 below LAN RFC1918.
+				if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 && ipScore < 40 {
+					ipScore = 40
+				}
+				cands = append(cands, candidate{ip: ip4.String(), score: ipScore})
 			}
 		}
 	}
@@ -443,6 +450,13 @@ func (t *a2aTransport) readSessionStream(ctx context.Context, sess *a2aSession, 
 					if rtt > 0 && rtt < 5*time.Second {
 						sess.rttNano.Store(int64(rtt))
 					}
+				}
+				// Always forward PONG to the runtime handler so the Dead-Man Switch watchdog stays alive.
+				t.mu.RLock()
+				handler := t.onFrame
+				t.mu.RUnlock()
+				if handler != nil {
+					handler(ctx, sess.peerNodeID, hdr, payload)
 				}
 				continue
 			}

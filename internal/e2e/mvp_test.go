@@ -87,7 +87,7 @@ func TestFullMVP_Enroll_Route_DirectA2A_AntiStuck(t *testing.T) {
 	srcA := hid.NewMockSource("hid0")
 	sinkA := hid.NewMockSink("vhid0")
 	rtA := agentrt.NewRuntime(agentrt.AgentOptions{
-		Config:    config.AgentConfig{NodeName: "Mac-Sim", HubAddress: hubCtrlAddr, P2PListenAddr: "127.0.0.1:0", DeadManTimeout: 1500 * time.Millisecond},
+		Config:    config.AgentConfig{NodeName: "Mac-Sim", HubAddress: hubCtrlAddr, P2PListenAddr: "127.0.0.1:0", MockHID: true, DeadManTimeout: 900 * time.Millisecond},
 		Identity:  idA,
 		Provider:  provA,
 		Transport: p2p.NewTransport(idA.NodeID, provA, nil),
@@ -103,7 +103,7 @@ func TestFullMVP_Enroll_Route_DirectA2A_AntiStuck(t *testing.T) {
 	srcB := hid.NewMockSource("hid0")
 	sinkB := hid.NewMockSink("vhid0")
 	rtB := agentrt.NewRuntime(agentrt.AgentOptions{
-		Config:    config.AgentConfig{NodeName: "Win-Sim", HubAddress: hubCtrlAddr, P2PListenAddr: "127.0.0.1:0", DeadManTimeout: 1500 * time.Millisecond},
+		Config:    config.AgentConfig{NodeName: "Win-Sim", HubAddress: hubCtrlAddr, P2PListenAddr: "127.0.0.1:0", MockHID: true, DeadManTimeout: 900 * time.Millisecond},
 		Identity:  idB,
 		Provider:  provB,
 		Transport: p2p.NewTransport(idB.NodeID, provB, nil),
@@ -123,14 +123,38 @@ func TestFullMVP_Enroll_Route_DirectA2A_AntiStuck(t *testing.T) {
 		return okA && okB && a.Status == domain.NodeOnline && b.Status == domain.NodeOnline
 	}, "agents online in registry")
 
-	// 3. Create A2A direct route node-a/worker/hid0 -> node-b/client/vhid0 with MAC_SWAP_CMD_CTRL.
-	rt, err := coord.CreateRoute(ctx, router.CreateRouteInput{
+	// 3a. First attach via node-centric TargetNodeID in MIRROR mode (no SinkRef exposed!).
+	rtMirror, err := coord.CreateRoute(ctx, router.CreateRouteInput{
 		SourceRef:       "node-a/worker/hid0",
-		SinkRef:         "node-b/client/vhid0",
+		TargetNodeID:    "node-b",
+		ShareMode:       domain.ShareMirror,
 		ModifierProfile: domain.ModifierMacSwapCmdCtrl,
 	})
 	if err != nil {
-		t.Fatalf("CreateRoute: %v", err)
+		t.Fatalf("CreateRoute MIRROR: %v", err)
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		for _, r := range coord.ListRoutes() {
+			if r.RouteID == rtMirror.RouteID && r.Status == domain.RouteActive {
+				return true
+			}
+		}
+		return false
+	}, "mirror route active")
+	if !srcA.IsGrabbed() || srcA.IsSuppressingLocal() {
+		t.Fatalf("expected MIRROR mode to capture without suppressing local input (grab=%v suppress=%v)", srcA.IsGrabbed(), srcA.IsSuppressingLocal())
+	}
+	_ = coord.DeleteRoute(ctx, rtMirror.RouteID)
+
+	// 3b. Switch to EXCLUSIVE route node-a/worker/hid0 -> node-b/client/vhid0 with MAC_SWAP_CMD_CTRL.
+	rt, err := coord.CreateRoute(ctx, router.CreateRouteInput{
+		SourceRef:       "node-a/worker/hid0",
+		SinkRef:         "node-b/client/vhid0",
+		ShareMode:       domain.ShareExclusive,
+		ModifierProfile: domain.ModifierMacSwapCmdCtrl,
+	})
+	if err != nil {
+		t.Fatalf("CreateRoute EXCLUSIVE: %v", err)
 	}
 	waitFor(t, 3*time.Second, func() bool {
 		for _, r := range coord.ListRoutes() {
@@ -138,8 +162,11 @@ func TestFullMVP_Enroll_Route_DirectA2A_AntiStuck(t *testing.T) {
 				return true
 			}
 		}
-		return srcA.IsGrabbed()
-	}, "route active and source grabbed")
+		return false
+	}, "exclusive route active")
+	if !srcA.IsGrabbed() || !srcA.IsSuppressingLocal() {
+		t.Fatalf("expected EXCLUSIVE mode to suppress local input (grab=%v suppress=%v)", srcA.IsGrabbed(), srcA.IsSuppressingLocal())
+	}
 
 	// 4. Emit Left Command (0xE3) KeyDown + mouse relative motion directly A -> B!
 	srcA.Emit(protocol.HIDEvent{
@@ -163,6 +190,26 @@ func TestFullMVP_Enroll_Route_DirectA2A_AntiStuck(t *testing.T) {
 	if got[0].Kind != protocol.HIDKindKey || got[0].UsageID != protocol.UsageKeyLeftCtrl || got[0].ValueX != 1 {
 		t.Fatalf("expected LeftGUI remapped to LeftCtrl Down, got %+v", got[0])
 	}
+
+	// 4b. Stay alive past the 900ms Dead-Man Switch window to verify PONG keepalive keeps grab active.
+	time.Sleep(1300 * time.Millisecond)
+	if !srcA.IsGrabbed() {
+		t.Fatalf("expected source A to remain grabbed past Dead-Man timeout via PONG keepalive")
+	}
+	srcA.Emit(protocol.HIDEvent{
+		Kind:      protocol.HIDKindKey,
+		UsagePage: protocol.UsagePageKeyboard,
+		UsageID:   protocol.UsageKeyA,
+		ValueX:    1,
+	})
+	waitFor(t, 1*time.Second, func() bool {
+		for _, ev := range sinkB.Snapshot() {
+			if ev.Kind == protocol.HIDKindKey && ev.UsageID == protocol.UsageKeyA && ev.ValueX == 1 {
+				return true
+			}
+		}
+		return false
+	}, "keystroke still delivered after Dead-Man keepalive window")
 
 	// 5. Switch source back to LOCAL while LeftCtrl is still held -> StateGuard must inject KeyUp!
 	if _, err := coord.SwitchHIDTarget(ctx, router.SwitchRouteInput{

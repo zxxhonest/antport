@@ -63,18 +63,40 @@ const (
 	ModifierMacSwapCmdCtrl ModifierProfile = "MAC_SWAP_CMD_CTRL"
 )
 
+// ShareMode defines whether a routed source device mirrors events to both local & remote
+// hosts or exclusively grabs/suppresses events on the source host.
+type ShareMode string
+
+const (
+	ShareExclusive ShareMode = "EXCLUSIVE" // Intercept & suppress locally; active only on target(s)
+	ShareMirror    ShareMode = "MIRROR"    // Copy events to target(s) while remaining active locally
+)
+
+// BTDeviceInfo describes a Bluetooth device discovered on an ant-agent host.
+type BTDeviceInfo struct {
+	MAC           string `json:"mac"`
+	Name          string `json:"name"`
+	ClassOfDevice uint32 `json:"class_of_device,omitempty"`
+	Category      string `json:"category"` // "keyboard" | "mouse" | "combo" | "audio" | "ble" | "other"
+	Connected     bool   `json:"connected"`
+	Paired        bool   `json:"paired"`
+	HIDPath       string `json:"hid_path,omitempty"`
+	EndpointID    string `json:"endpoint_id,omitempty"`
+}
+
 // AgentNode represents a physical or virtual host running ant-agent.
 type AgentNode struct {
-	NodeID          string     `json:"node_id"`
-	Name            string     `json:"name"`
-	OSType          OSType     `json:"os_type"`
-	LocationTag     string     `json:"location_tag"`
-	DataPlaneAddrs  []string   `json:"data_plane_addrs"`
-	CertFingerprint string     `json:"cert_fingerprint"`
-	Status          NodeStatus `json:"status"`
-	CtrlRTTUS       int32      `json:"ctrl_rtt_us"`
-	LastSeenAt      time.Time  `json:"last_seen_at"`
-	Endpoints       []Endpoint `json:"endpoints"`
+	NodeID           string         `json:"node_id"`
+	Name             string         `json:"name"`
+	OSType           OSType         `json:"os_type"`
+	LocationTag      string         `json:"location_tag"`
+	DataPlaneAddrs   []string       `json:"data_plane_addrs"`
+	CertFingerprint  string         `json:"cert_fingerprint"`
+	Status           NodeStatus     `json:"status"`
+	CtrlRTTUS        int32          `json:"ctrl_rtt_us"`
+	LastSeenAt       time.Time      `json:"last_seen_at"`
+	Endpoints        []Endpoint     `json:"endpoints"`
+	BluetoothDevices []BTDeviceInfo `json:"bluetooth_devices,omitempty"`
 }
 
 // LogicalDevice anchors a physical peripheral across AP roaming transitions (Phase 3).
@@ -100,7 +122,7 @@ type Endpoint struct {
 }
 
 // Route represents a directed Source -> Sink mapping coordinated by antportd
-// and executed directly Agent-to-Agent over QUIC.
+// and executed directly Agent-to-Agent.
 type Route struct {
 	RouteID         uint32          `json:"route_id"`
 	Epoch           uint16          `json:"epoch"`
@@ -108,6 +130,7 @@ type Route struct {
 	SinkRef         string          `json:"sink_ref"`
 	MediaType       MediaType       `json:"media_type"`
 	ForwardMode     ForwardMode     `json:"forward_mode"`
+	ShareMode       ShareMode       `json:"share_mode"`
 	ModifierProfile ModifierProfile `json:"modifier_profile"`
 	Status          RouteStatus     `json:"status"`
 	PeerRTTUS       int32           `json:"peer_rtt_us,omitempty"`

@@ -191,5 +191,10 @@ func cloneNode(n domain.AgentNode) domain.AgentNode {
 		copy(eps, n.Endpoints)
 		n.Endpoints = eps
 	}
+	if n.BluetoothDevices != nil {
+		bts := make([]domain.BTDeviceInfo, len(n.BluetoothDevices))
+		copy(bts, n.BluetoothDevices)
+		n.BluetoothDevices = bts
+	}
 	return n
 }

@@ -204,6 +204,8 @@ func (s *httpServer) handleRoutes(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			SourceRef       string                 `json:"source_ref"`
 			SinkRef         string                 `json:"sink_ref"`
+			TargetNodeID    string                 `json:"target_node_id"`
+			ShareMode       domain.ShareMode       `json:"share_mode"`
 			ModifierProfile domain.ModifierProfile `json:"modifier_profile"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -213,6 +215,8 @@ func (s *httpServer) handleRoutes(w http.ResponseWriter, r *http.Request) {
 		rt, err := s.opts.Coordinator.CreateRoute(r.Context(), router.CreateRouteInput{
 			SourceRef:       req.SourceRef,
 			SinkRef:         req.SinkRef,
+			TargetNodeID:    req.TargetNodeID,
+			ShareMode:       req.ShareMode,
 			ModifierProfile: req.ModifierProfile,
 		})
 		if err != nil {
@@ -233,6 +237,8 @@ func (s *httpServer) handleSwitchRoute(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SourceEndpointID     string                 `json:"source_endpoint_id"`
 		TargetSinkEndpointID string                 `json:"target_sink_endpoint_id"`
+		TargetNodeID         string                 `json:"target_node_id"`
+		ShareMode            domain.ShareMode       `json:"share_mode"`
 		ModifierProfile      domain.ModifierProfile `json:"modifier_profile"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -242,6 +248,8 @@ func (s *httpServer) handleSwitchRoute(w http.ResponseWriter, r *http.Request) {
 	rt, err := s.opts.Coordinator.SwitchHIDTarget(r.Context(), router.SwitchRouteInput{
 		SourceEndpointID: req.SourceEndpointID,
 		TargetSinkID:     req.TargetSinkEndpointID,
+		TargetNodeID:     req.TargetNodeID,
+		ShareMode:        req.ShareMode,
 		ModifierProfile:  req.ModifierProfile,
 	})
 	if err != nil {

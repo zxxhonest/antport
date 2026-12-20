@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"antport/internal/agent/bluetooth"
 	"antport/internal/agent/hid"
 	agentrt "antport/internal/agent/runtime"
 	"antport/internal/config"
@@ -194,6 +195,19 @@ func runDevices() {
 		_ = sink.Close()
 	} else {
 		fmt.Printf("[CLIENT SINK]   unavailable: %v\n", err)
+	}
+	btDevs, err := bluetooth.ScanConnectedDevices()
+	if err != nil {
+		fmt.Printf("[BLUETOOTH]     scan error: %v\n", err)
+		return
+	}
+	if len(btDevs) == 0 {
+		fmt.Println("[BLUETOOTH]     no connected bluetooth devices found")
+		return
+	}
+	for _, d := range btDevs {
+		fmt.Printf("[BLUETOOTH]     %s  mac=%s  category=%s  connected=%v  hid_path=%s\n",
+			d.Name, d.MAC, d.Category, d.Connected, d.HIDPath)
 	}
 }
 

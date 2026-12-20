@@ -79,21 +79,52 @@ func (c *coordinator) SetDispatcher(disp CommandDispatcher) {
 	c.dispatcher = disp
 }
 
+func (c *coordinator) resolveSinkForNode(targetNodeID string, mediaType domain.MediaType) (domain.Endpoint, domain.AgentNode, error) {
+	node, ok := c.reg.GetNode(targetNodeID)
+	if !ok {
+		return domain.Endpoint{}, domain.AgentNode{}, fmt.Errorf("%w: node=%s", ErrNodeOffline, targetNodeID)
+	}
+	if node.Status != domain.NodeOnline {
+		return domain.Endpoint{}, domain.AgentNode{}, fmt.Errorf("%w: node=%s", ErrNodeOffline, targetNodeID)
+	}
+	for _, ep := range node.Endpoints {
+		if ep.Direction == domain.DirectionSink && ep.MediaType == mediaType {
+			return ep, node, nil
+		}
+	}
+	return domain.Endpoint{}, domain.AgentNode{}, fmt.Errorf("%w: node=%s has no %s consumer", ErrEndpointNotFound, targetNodeID, mediaType)
+}
+
 func (c *coordinator) CreateRoute(ctx context.Context, in CreateRouteInput) (domain.Route, error) {
 	srcEP, srcNode, ok := c.reg.ResolveSourceEndpoint(in.SourceRef)
 	if !ok {
 		return domain.Route{}, fmt.Errorf("%w: source=%s", ErrEndpointNotFound, in.SourceRef)
 	}
-	sinkEP, ok := c.reg.GetEndpoint(in.SinkRef)
-	if !ok {
-		return domain.Route{}, fmt.Errorf("%w: sink=%s", ErrEndpointNotFound, in.SinkRef)
-	}
-	sinkNode, ok := c.reg.GetNode(sinkEP.NodeID)
-	if !ok || sinkNode.Status != domain.NodeOnline {
-		return domain.Route{}, fmt.Errorf("%w: sink node=%s", ErrNodeOffline, sinkEP.NodeID)
+	var sinkEP domain.Endpoint
+	var sinkNode domain.AgentNode
+	if in.SinkRef != "" {
+		sinkEP, ok = c.reg.GetEndpoint(in.SinkRef)
+		if !ok {
+			return domain.Route{}, fmt.Errorf("%w: sink=%s", ErrEndpointNotFound, in.SinkRef)
+		}
+		sinkNode, ok = c.reg.GetNode(sinkEP.NodeID)
+		if !ok || sinkNode.Status != domain.NodeOnline {
+			return domain.Route{}, fmt.Errorf("%w: sink node=%s", ErrNodeOffline, sinkEP.NodeID)
+		}
+	} else if in.TargetNodeID != "" {
+		var err error
+		sinkEP, sinkNode, err = c.resolveSinkForNode(in.TargetNodeID, srcEP.MediaType)
+		if err != nil {
+			return domain.Route{}, err
+		}
+	} else {
+		return domain.Route{}, fmt.Errorf("%w: either target_node_id or sink_ref is required", ErrEndpointNotFound)
 	}
 	if srcNode.Status != domain.NodeOnline {
 		return domain.Route{}, fmt.Errorf("%w: source node=%s", ErrNodeOffline, srcNode.NodeID)
+	}
+	if srcNode.NodeID == sinkNode.NodeID {
+		return domain.Route{}, errors.New("router: cannot attach a device to the same host it belongs to")
 	}
 	if srcEP.MediaType != sinkEP.MediaType {
 		return domain.Route{}, ErrMediaTypeMismatch
@@ -111,9 +142,19 @@ func (c *coordinator) CreateRoute(ctx context.Context, in CreateRouteInput) (dom
 		}
 	}
 
+	shareMode := in.ShareMode
+	if shareMode != domain.ShareMirror && shareMode != domain.ShareExclusive {
+		shareMode = domain.ShareExclusive
+	}
+
 	token, err := newSessionToken()
 	if err != nil {
 		return domain.Route{}, err
+	}
+
+	srcHIDPath := ""
+	if srcEP.Metadata != nil {
+		srcHIDPath = srcEP.Metadata["hid_path"]
 	}
 
 	c.mu.Lock()
@@ -126,6 +167,7 @@ func (c *coordinator) CreateRoute(ctx context.Context, in CreateRouteInput) (dom
 		SinkRef:         sinkEP.EndpointID,
 		MediaType:       srcEP.MediaType,
 		ForwardMode:     domain.ForwardDirect,
+		ShareMode:       shareMode,
 		ModifierProfile: profile,
 		Status:          domain.RoutePending,
 		UpdatedAt:       time.Now().UTC(),
@@ -140,15 +182,18 @@ func (c *coordinator) CreateRoute(ctx context.Context, in CreateRouteInput) (dom
 	c.emit("route.updated", rt)
 
 	if disp != nil {
-		// Authorize Sink BEFORE telling Source to dial & grab.
+		// Authorize Sink BEFORE telling Source to dial & grab/mirror.
 		sinkCmd := RouteCommand{
 			TargetNodeID:    sinkNode.NodeID,
 			Action:          "START",
 			RouteID:         rt.RouteID,
 			Epoch:           rt.Epoch,
 			LocalEndpointID: sinkEP.EndpointID,
+			SourceDeviceID:  srcEP.DeviceID,
+			SourceHIDPath:   srcHIDPath,
 			MediaType:       rt.MediaType,
 			LocalDirection:  domain.DirectionSink,
+			ShareMode:       shareMode,
 			PeerNodeID:      srcNode.NodeID,
 			PeerAddrs:       srcNode.DataPlaneAddrs,
 			PeerFingerprint: srcNode.CertFingerprint,
@@ -164,8 +209,11 @@ func (c *coordinator) CreateRoute(ctx context.Context, in CreateRouteInput) (dom
 			RouteID:         rt.RouteID,
 			Epoch:           rt.Epoch,
 			LocalEndpointID: srcEP.EndpointID,
+			SourceDeviceID:  srcEP.DeviceID,
+			SourceHIDPath:   srcHIDPath,
 			MediaType:       rt.MediaType,
 			LocalDirection:  domain.DirectionSource,
+			ShareMode:       shareMode,
 			PeerNodeID:      sinkNode.NodeID,
 			PeerAddrs:       sinkNode.DataPlaneAddrs,
 			PeerFingerprint: sinkNode.CertFingerprint,
@@ -203,11 +251,28 @@ func (c *coordinator) DeleteRoute(ctx context.Context, routeID uint32) error {
 }
 
 func (c *coordinator) SwitchHIDTarget(ctx context.Context, in SwitchRouteInput) (*domain.Route, error) {
-	// Step 1: stop all currently active routes originating from this source endpoint.
-	c.mu.Lock()
+	toLocal := (in.TargetSinkID == "" && in.TargetNodeID == "") || strings.EqualFold(in.TargetSinkID, "LOCAL") || strings.EqualFold(in.TargetNodeID, "LOCAL")
+	shareMode := in.ShareMode
+	if shareMode != domain.ShareMirror && shareMode != domain.ShareExclusive {
+		shareMode = domain.ShareExclusive
+	}
+
+	resolvedSinkID := in.TargetSinkID
+	if !toLocal && resolvedSinkID == "" && in.TargetNodeID != "" {
+		if ep, _, err := c.resolveSinkForNode(in.TargetNodeID, domain.MediaHID); err == nil {
+			resolvedSinkID = ep.EndpointID
+		}
+	}
+
+	// For EXCLUSIVE or LOCAL, stop existing active routes for this source first.
+	// For MIRROR, allow 1->N fan-out alongside other MIRROR routes to the same source.
 	var prevRoutes []domain.Route
+	c.mu.Lock()
 	for id, rt := range c.routes {
 		if rt.SourceRef == in.SourceEndpointID && (rt.Status == domain.RouteActive || rt.Status == domain.RoutePending || rt.Status == domain.RouteSwitching) {
+			if !toLocal && shareMode == domain.ShareMirror && rt.ShareMode == domain.ShareMirror && rt.SinkRef != resolvedSinkID {
+				continue
+			}
 			rt.Status = domain.RouteSuspended
 			rt.UpdatedAt = time.Now().UTC()
 			c.routes[id] = rt
@@ -219,20 +284,22 @@ func (c *coordinator) SwitchHIDTarget(ctx context.Context, in SwitchRouteInput) 
 
 	// Always stop old Sink first so StateGuard releases all pressed keys before switching.
 	for _, old := range prevRoutes {
-		c.stopSinkFirst(ctx, disp, old, in.TargetSinkID == "" || strings.EqualFold(in.TargetSinkID, "LOCAL"))
+		c.stopSinkFirst(ctx, disp, old, toLocal)
 		if c.repo != nil {
 			_ = c.repo.SaveRoute(ctx, old)
 		}
 		c.emit("route.updated", old)
 	}
 
-	if in.TargetSinkID == "" || strings.EqualFold(in.TargetSinkID, "LOCAL") {
+	if toLocal {
 		return nil, nil
 	}
 
 	rt, err := c.CreateRoute(ctx, CreateRouteInput{
 		SourceRef:       in.SourceEndpointID,
-		SinkRef:         in.TargetSinkID,
+		SinkRef:         resolvedSinkID,
+		TargetNodeID:    in.TargetNodeID,
+		ShareMode:       shareMode,
 		ModifierProfile: in.ModifierProfile,
 	})
 	if err != nil {

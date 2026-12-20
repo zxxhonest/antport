@@ -30,6 +30,33 @@ type Source interface {
 	Close() error
 }
 
+// CaptureTarget describes one active outbound capture target (per-device when supported).
+type CaptureTarget struct {
+	RouteID       uint32
+	DeviceID      string // Bluetooth MAC (empty = global all-device source)
+	HIDPath       string // Linux /dev/input/eventX
+	SuppressLocal bool
+}
+
+// RouteScopedSource is implemented by platform HID sources that isolate capture/suppression
+// to specific attached devices (e.g. Windows V99 5.0 vs MX Master 3 via RawInput MAC tracking,
+// or Linux per-eventX evdev).
+type RouteScopedSource interface {
+	SetCaptureTargets(targets []CaptureTarget) error
+}
+
+// ModeAwareSource is implemented by platform HID sources supporting both MIRROR
+// (copy without local suppression) and EXCLUSIVE (suppress local OS handling).
+type ModeAwareSource interface {
+	SetCaptureMode(active bool, suppressLocal bool) error
+}
+
+// DeviceScopedSource is optionally implemented by platform HID sources that can
+// isolate capture/grab to specific device paths (e.g. Linux /dev/input/event8).
+type DeviceScopedSource interface {
+	SetDeviceGrab(devicePath string, active bool, suppressLocal bool) error
+}
+
 // Sink represents the logical Client side: injects remote normalized HID events into the local OS
 // (Linux /dev/uinput, Windows SendInput, macOS CGEventPost).
 type Sink interface {
