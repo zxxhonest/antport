@@ -14,6 +14,7 @@ export const useTopologyStore = defineStore('topology', () => {
 
   let wsClient: AntPortEventClient | null = null
   let unsubscribe: (() => void) | null = null
+  let unsubStatus: (() => void) | null = null
 
   const onlineNodes = computed(() => nodes.value.filter((n) => n.status === 'ONLINE'))
   const activeRoutes = computed(() => routes.value.filter((r) => r.status === 'ACTIVE'))
@@ -106,17 +107,21 @@ export const useTopologyStore = defineStore('topology', () => {
   function startRealtime(): void {
     if (wsClient) return
     wsClient = new AntPortEventClient()
+    unsubStatus = wsClient.onStatus((ok) => {
+      wsConnected.value = ok
+    })
     unsubscribe = wsClient.subscribe((evt) => {
       wsConnected.value = true
       handleEvent(evt)
     })
     wsClient.connect()
-    wsConnected.value = true
   }
 
   function stopRealtime(): void {
     unsubscribe?.()
     unsubscribe = null
+    unsubStatus?.()
+    unsubStatus = null
     wsClient?.disconnect()
     wsClient = null
     wsConnected.value = false

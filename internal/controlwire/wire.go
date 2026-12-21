@@ -73,14 +73,15 @@ type AgentMessage struct {
 }
 
 type RegisterAgentPayload struct {
-	NodeID           string                `json:"node_id"`
-	Name             string                `json:"name"`
-	OSType           domain.OSType         `json:"os_type"`
-	LocationTag      string                `json:"location_tag"`
-	DataPlaneAddrs   []string              `json:"data_plane_addrs"`
-	CertFingerprint  string                `json:"cert_fingerprint"`
-	Endpoints        []domain.Endpoint     `json:"endpoints"`
-	BluetoothDevices []domain.BTDeviceInfo `json:"bluetooth_devices,omitempty"`
+	NodeID           string                   `json:"node_id"`
+	Name             string                   `json:"name"`
+	OSType           domain.OSType            `json:"os_type"`
+	LocationTag      string                   `json:"location_tag"`
+	DataPlaneAddrs   []string                 `json:"data_plane_addrs"`
+	CertFingerprint  string                   `json:"cert_fingerprint"`
+	Endpoints        []domain.Endpoint        `json:"endpoints"`
+	BluetoothDevices []domain.BTDeviceInfo    `json:"bluetooth_devices,omitempty"`
+	AudioDevices     []domain.AudioDeviceInfo `json:"audio_devices,omitempty"`
 }
 
 type HeartbeatPayload struct {
@@ -90,11 +91,13 @@ type HeartbeatPayload struct {
 }
 
 type EndpointSyncPayload struct {
-	FullReplace      bool                  `json:"full_replace"`
-	Upsert           []domain.Endpoint     `json:"upsert,omitempty"`
-	RemoveIDs        []string              `json:"remove_ids,omitempty"`
-	BluetoothDevices []domain.BTDeviceInfo `json:"bluetooth_devices,omitempty"`
-	HasBTDevices     bool                  `json:"has_bt_devices,omitempty"`
+	FullReplace      bool                     `json:"full_replace"`
+	Upsert           []domain.Endpoint        `json:"upsert,omitempty"`
+	RemoveIDs        []string                 `json:"remove_ids,omitempty"`
+	BluetoothDevices []domain.BTDeviceInfo    `json:"bluetooth_devices,omitempty"`
+	HasBTDevices     bool                     `json:"has_bt_devices,omitempty"`
+	AudioDevices     []domain.AudioDeviceInfo `json:"audio_devices,omitempty"`
+	HasAudioDevices  bool                     `json:"has_audio_devices,omitempty"`
 }
 
 type HotkeySwitchPayload struct {

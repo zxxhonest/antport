@@ -300,6 +300,7 @@ func (s *hubControlServer) handleControlStream(ctx context.Context, conn *tls.Co
 		CertFingerprint:  verifiedFP,
 		Endpoints:        reg.Endpoints,
 		BluetoothDevices: reg.BluetoothDevices,
+		AudioDevices:     reg.AudioDevices,
 	}
 	if err := s.reg.RegisterAgent(ctx, node); err != nil {
 		_ = ac.send(controlwire.HubCommand{
@@ -366,6 +367,14 @@ func (s *hubControlServer) handleControlStream(ctx context.Context, conn *tls.Co
 					}
 					if u, ok := s.reg.(btUpdater); ok {
 						_ = u.UpdateBluetoothDevices(ctx, nodeID, msg.EndpointSync.BluetoothDevices)
+					}
+				}
+				if msg.EndpointSync.HasAudioDevices {
+					type audioUpdater interface {
+						UpdateAudioDevices(ctx context.Context, nodeID string, devices []domain.AudioDeviceInfo) error
+					}
+					if u, ok := s.reg.(audioUpdater); ok {
+						_ = u.UpdateAudioDevices(ctx, nodeID, msg.EndpointSync.AudioDevices)
 					}
 				}
 			}

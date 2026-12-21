@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"antport/internal/agent/audio"
 	"antport/internal/agent/bluetooth"
 	"antport/internal/agent/hid"
 	"antport/internal/agent/hid/keymap"
@@ -152,6 +153,7 @@ func (c *mTLSControlClient) Register(ctx context.Context, node domain.AgentNode)
 			CertFingerprint:  node.CertFingerprint,
 			Endpoints:        node.Endpoints,
 			BluetoothDevices: node.BluetoothDevices,
+			AudioDevices:     node.AudioDevices,
 		},
 	})
 }
@@ -175,6 +177,29 @@ func (c *mTLSControlClient) SyncEndpoints(ctx context.Context, fullReplace bool,
 			FullReplace: fullReplace,
 			Upsert:      upsert,
 			RemoveIDs:   removeIDs,
+		},
+	})
+}
+
+func (c *mTLSControlClient) SyncEndpointsWithDevices(
+	ctx context.Context,
+	fullReplace bool,
+	upsert []domain.Endpoint,
+	removeIDs []string,
+	btDevices []domain.BTDeviceInfo,
+	audioDevices []domain.AudioDeviceInfo,
+) error {
+	_ = ctx
+	return c.writeMsg(controlwire.AgentMessage{
+		Type: controlwire.MsgEndpointSync,
+		EndpointSync: &controlwire.EndpointSyncPayload{
+			FullReplace:      fullReplace,
+			Upsert:           upsert,
+			RemoveIDs:        removeIDs,
+			BluetoothDevices: btDevices,
+			HasBTDevices:     true,
+			AudioDevices:     audioDevices,
+			HasAudioDevices:  true,
 		},
 	})
 }
@@ -307,23 +332,28 @@ type AgentOptions struct {
 }
 
 type outboundRoute struct {
-	routeID       uint32
-	epoch         uint16
-	endpointID    string
-	deviceID      string
-	hidPath       string
-	shareMode     domain.ShareMode
-	session       p2p.PeerSession
-	sessionToken  []byte
-	seq           atomic.Uint32
-	lastPongNano  atomic.Int64
+	routeID      uint32
+	epoch        uint16
+	endpointID   string
+	deviceID     string
+	hidPath      string
+	mediaType    domain.MediaType
+	shareMode    domain.ShareMode
+	session      p2p.PeerSession
+	sessionToken []byte
+	audioSrc     audio.Source
+	audioCancel  context.CancelFunc
+	seq          atomic.Uint32
+	lastPongNano atomic.Int64
 }
 
 type inboundRoute struct {
-	routeID uint32
-	epoch   uint16
-	profile domain.ModifierProfile
-	lastRx  atomic.Int64
+	routeID   uint32
+	epoch     uint16
+	mediaType domain.MediaType
+	profile   domain.ModifierProfile
+	audioSink audio.Sink
+	lastRx    atomic.Int64
 }
 
 type unifiedRuntime struct {
@@ -333,14 +363,17 @@ type unifiedRuntime struct {
 	stateGuard    hid.StateGuard
 	baseEndpoints []domain.Endpoint
 
-	mu         sync.RWMutex
-	btDevices  []domain.BTDeviceInfo
-	btEPs      []domain.Endpoint
-	btSig      string
-	activeOut  map[uint32]*outboundRoute
-	activeIn   map[uint32]*inboundRoute
-	srcEventCh chan protocol.HIDEvent
-	stopCancel context.CancelFunc
+	mu           sync.RWMutex
+	btDevices    []domain.BTDeviceInfo
+	btEPs        []domain.Endpoint
+	btSig        string
+	audioDevices []domain.AudioDeviceInfo
+	audioEPs     []domain.Endpoint
+	audioSig     string
+	activeOut    map[uint32]*outboundRoute
+	activeIn     map[uint32]*inboundRoute
+	srcEventCh   chan protocol.HIDEvent
+	stopCancel   context.CancelFunc
 }
 
 // NewRuntime builds a unified ant-agent Runtime hosting both logical Worker and logical Client.
@@ -402,9 +435,10 @@ func NewRuntime(opts AgentOptions) Runtime {
 func (r *unifiedRuntime) LocalEndpoints() []domain.Endpoint {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make([]domain.Endpoint, 0, len(r.baseEndpoints)+len(r.btEPs))
+	out := make([]domain.Endpoint, 0, len(r.baseEndpoints)+len(r.btEPs)+len(r.audioEPs))
 	out = append(out, r.baseEndpoints...)
 	out = append(out, r.btEPs...)
+	out = append(out, r.audioEPs...)
 	return out
 }
 
@@ -430,10 +464,55 @@ func (r *unifiedRuntime) scanBluetoothOnce() (changed bool, devs []domain.BTDevi
 	return changed, enriched, btEPs
 }
 
+func (r *unifiedRuntime) scanAudioOnce() (changed bool, devs []domain.AudioDeviceInfo, eps []domain.Endpoint) {
+	if r.opts.Config.MockHID {
+		return false, nil, nil
+	}
+	rawDevs, err := audio.ScanAudioDevices()
+	if err != nil {
+		return false, nil, nil
+	}
+	enriched, audEPs := audio.BuildEndpointsForAudio(r.opts.Identity.NodeID, rawDevs)
+	// On Windows, expose system playback loopback source so other hosts' speakers/headphones can be attached.
+	if runtime.GOOS == "windows" {
+		audEPs = append(audEPs, domain.Endpoint{
+			EndpointID:  fmt.Sprintf("%s/worker/aud-loopback", r.opts.Identity.NodeID),
+			NodeID:      r.opts.Identity.NodeID,
+			DeviceID:    "system-loopback",
+			Name:        "系统音频输出回环 (Loopback)",
+			LogicalRole: domain.RoleWorker,
+			MediaType:   domain.MediaAudio,
+			Direction:   domain.DirectionSource,
+			Transport:   "AUDIO_LOOPBACK",
+			State:       "IDLE",
+			Metadata:    map[string]string{"audio_role": "loopback", "is_default": "true"},
+		})
+	}
+	sig := audioSignature(enriched)
+
+	r.mu.Lock()
+	changed = sig != r.audioSig
+	if changed {
+		r.audioSig = sig
+		r.audioDevices = enriched
+		r.audioEPs = audEPs
+	}
+	r.mu.Unlock()
+	return changed, enriched, audEPs
+}
+
 func btSignature(devs []domain.BTDeviceInfo) string {
 	var b string
 	for _, d := range devs {
 		b += fmt.Sprintf("%s|%s|%s|%v|%s;", d.MAC, d.Name, d.Category, d.Connected, d.HIDPath)
+	}
+	return b
+}
+
+func audioSignature(devs []domain.AudioDeviceInfo) string {
+	var b string
+	for _, d := range devs {
+		b += fmt.Sprintf("%s|%s|%s|%s|%v|%v;", d.DeviceID, d.Name, d.Role, d.Transport, d.IsDefault, d.Connected)
 	}
 	return b
 }
@@ -449,13 +528,18 @@ func (r *unifiedRuntime) btScanLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			changed, devs, _ := r.scanBluetoothOnce()
-			if !changed {
+			btChanged, _, _ := r.scanBluetoothOnce()
+			audChanged, _, _ := r.scanAudioOnce()
+			if !btChanged && !audChanged {
 				continue
 			}
-			r.logger.Info("bluetooth device list changed", "connected_count", len(devs))
+			r.mu.RLock()
+			btSnap := append([]domain.BTDeviceInfo(nil), r.btDevices...)
+			audSnap := append([]domain.AudioDeviceInfo(nil), r.audioDevices...)
+			r.mu.RUnlock()
+			r.logger.Info("peripheral device list changed", "bt_count", len(btSnap), "audio_count", len(audSnap))
 			if cc, ok := r.opts.Control.(*mTLSControlClient); ok {
-				_ = cc.SyncEndpointsWithBT(ctx, true, r.LocalEndpoints(), nil, devs)
+				_ = cc.SyncEndpointsWithDevices(ctx, true, r.LocalEndpoints(), nil, btSnap, audSnap)
 			} else {
 				_ = r.opts.Control.SyncEndpoints(ctx, true, r.LocalEndpoints(), nil)
 			}
@@ -488,10 +572,14 @@ func (r *unifiedRuntime) Start(ctx context.Context) error {
 	// Start Dead-Man Switch watchdog (auto-ungrab if peer stops responding; auto-release if sink stream stalls).
 	go r.watchdogLoop(runCtx)
 
-	// Initial Bluetooth connected-device scan before registering with antportd.
+	// Initial Bluetooth + Audio device scan before registering with antportd.
 	_, initialBT, _ := r.scanBluetoothOnce()
+	_, initialAudio, _ := r.scanAudioOnce()
 	if len(initialBT) > 0 {
 		r.logger.Info("discovered connected bluetooth devices", "count", len(initialBT))
+	}
+	if len(initialAudio) > 0 {
+		r.logger.Info("discovered audio devices", "count", len(initialAudio))
 	}
 
 	// Connect to antportd Hub control plane.
@@ -501,6 +589,7 @@ func (r *unifiedRuntime) Start(ctx context.Context) error {
 	}
 	r.mu.RLock()
 	btSnapshot := append([]domain.BTDeviceInfo(nil), r.btDevices...)
+	audSnapshot := append([]domain.AudioDeviceInfo(nil), r.audioDevices...)
 	r.mu.RUnlock()
 	node := domain.AgentNode{
 		NodeID:           r.opts.Identity.NodeID,
@@ -511,6 +600,7 @@ func (r *unifiedRuntime) Start(ctx context.Context) error {
 		CertFingerprint:  r.opts.Identity.CertFingerprint,
 		Endpoints:        r.LocalEndpoints(),
 		BluetoothDevices: btSnapshot,
+		AudioDevices:     audSnapshot,
 	}
 	if err := r.opts.Control.Register(runCtx, node); err != nil {
 		return err
@@ -534,6 +624,23 @@ func (r *unifiedRuntime) ApplyDirective(ctx context.Context, d RouteDirective) e
 	}
 }
 
+func (r *unifiedRuntime) findAudioSystemPath(epID string) (string, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, ep := range r.audioEPs {
+		if ep.EndpointID == epID {
+			if ep.Metadata != nil && ep.Metadata["audio_role"] == "loopback" {
+				return "", true
+			}
+			if ep.Metadata != nil {
+				return ep.Metadata["system_path"], false
+			}
+			return "", false
+		}
+	}
+	return "", false
+}
+
 func (r *unifiedRuntime) applySinkDirective(ctx context.Context, d RouteDirective) error {
 	switch d.Action {
 	case "START", "HANDOVER":
@@ -547,8 +654,24 @@ func (r *unifiedRuntime) applySinkDirective(ctx context.Context, d RouteDirectiv
 			_ = r.opts.Control.SendRouteAck(ctx, d.RouteID, d.Epoch, false, "", 0, err.Error())
 			return err
 		}
+		var audSink audio.Sink
+		if d.MediaType == domain.MediaAudio {
+			sysPath, _ := r.findAudioSystemPath(d.LocalEndpointID)
+			sk, err := audio.OpenPlatformAudioSink(sysPath, audio.DefaultFormat)
+			if err != nil {
+				_ = r.opts.Control.SendRouteAck(ctx, d.RouteID, d.Epoch, false, "", 0, err.Error())
+				return err
+			}
+			if err := sk.Open(context.Background(), audio.DefaultFormat, 40*time.Millisecond); err != nil {
+				_ = sk.Close()
+				_ = r.opts.Control.SendRouteAck(ctx, d.RouteID, d.Epoch, false, "", 0, err.Error())
+				return err
+			}
+			audSink = sk
+			r.logger.Info("audio sink opened for A2A route", "route_id", d.RouteID, "endpoint", d.LocalEndpointID)
+		}
 		r.mu.Lock()
-		ir := &inboundRoute{routeID: d.RouteID, epoch: d.Epoch, profile: d.ModifierProfile}
+		ir := &inboundRoute{routeID: d.RouteID, epoch: d.Epoch, mediaType: d.MediaType, profile: d.ModifierProfile, audioSink: audSink}
 		ir.lastRx.Store(time.Now().UnixNano())
 		r.activeIn[d.RouteID] = ir
 		r.mu.Unlock()
@@ -557,9 +680,13 @@ func (r *unifiedRuntime) applySinkDirective(ctx context.Context, d RouteDirectiv
 	case "STOP":
 		r.opts.Transport.RevokeIncoming(d.RouteID)
 		r.mu.Lock()
+		old := r.activeIn[d.RouteID]
 		delete(r.activeIn, d.RouteID)
 		r.mu.Unlock()
-		if r.stateGuard != nil {
+		if old != nil && old.audioSink != nil {
+			_ = old.audioSink.Close()
+		}
+		if r.stateGuard != nil && (old == nil || old.mediaType == domain.MediaHID) {
 			_ = r.stateGuard.ForceReleaseAll()
 		}
 		return nil
@@ -570,6 +697,9 @@ func (r *unifiedRuntime) applySinkDirective(ctx context.Context, d RouteDirectiv
 func (r *unifiedRuntime) applySourceDirective(ctx context.Context, d RouteDirective) error {
 	switch d.Action {
 	case "START":
+		if d.MediaType == domain.MediaAudio {
+			return r.startAudioSourceRoute(ctx, d)
+		}
 		if r.opts.HIDSource == nil {
 			err := errors.New("agent has no HID source enabled")
 			_ = r.opts.Control.SendRouteAck(ctx, d.RouteID, d.Epoch, false, "", 0, err.Error())
@@ -607,6 +737,7 @@ func (r *unifiedRuntime) applySourceDirective(ctx context.Context, d RouteDirect
 			endpointID:   d.LocalEndpointID,
 			deviceID:     d.SourceDeviceID,
 			hidPath:      d.SourceHIDPath,
+			mediaType:    domain.MediaHID,
 			shareMode:    mode,
 			session:      sess,
 			sessionToken: d.SessionToken,
@@ -629,16 +760,95 @@ func (r *unifiedRuntime) applySourceDirective(ctx context.Context, d RouteDirect
 	return nil
 }
 
+func (r *unifiedRuntime) startAudioSourceRoute(ctx context.Context, d RouteDirective) error {
+	if err := r.opts.Transport.RegisterOutboundKey(d.RouteID, d.Epoch, d.SessionToken); err != nil {
+		_ = r.opts.Control.SendRouteAck(ctx, d.RouteID, d.Epoch, false, "", 0, err.Error())
+		return err
+	}
+	sess, err := r.opts.Transport.DialOrReuse(ctx, d.Peer)
+	if err != nil {
+		_ = r.opts.Control.SendRouteAck(ctx, d.RouteID, d.Epoch, false, "", 0, err.Error())
+		return err
+	}
+	if err := sess.SendReliable(ctx, protocol.Header{
+		Type:        protocol.FrameTypeCtrl,
+		Flags:       protocol.FlagDiscontinuity,
+		Epoch:       d.Epoch,
+		RouteID:     d.RouteID,
+		SubType:     protocol.CtrlSubTypeHelloAuth,
+		TimestampUS: uint64(time.Now().UnixMicro()),
+	}, d.SessionToken); err != nil {
+		_ = r.opts.Control.SendRouteAck(ctx, d.RouteID, d.Epoch, false, "", 0, err.Error())
+		return err
+	}
+
+	sysPath, loopback := r.findAudioSystemPath(d.LocalEndpointID)
+	src, err := audio.OpenPlatformAudioSource(sysPath, loopback, audio.DefaultFormat)
+	if err != nil {
+		_ = r.opts.Control.SendRouteAck(ctx, d.RouteID, d.Epoch, false, "", 0, err.Error())
+		return err
+	}
+	audCtx, audCancel := context.WithCancel(context.Background())
+	if err := src.Open(audCtx, audio.DefaultFormat); err != nil {
+		audCancel()
+		_ = src.Close()
+		_ = r.opts.Control.SendRouteAck(ctx, d.RouteID, d.Epoch, false, "", 0, err.Error())
+		return err
+	}
+
+	ob := &outboundRoute{
+		routeID:      d.RouteID,
+		epoch:        d.Epoch,
+		endpointID:   d.LocalEndpointID,
+		deviceID:     d.SourceDeviceID,
+		mediaType:    domain.MediaAudio,
+		shareMode:    d.ShareMode,
+		session:      sess,
+		sessionToken: d.SessionToken,
+		audioSrc:     src,
+		audioCancel:  audCancel,
+	}
+	ob.lastPongNano.Store(time.Now().UnixNano())
+	r.mu.Lock()
+	r.activeOut[d.RouteID] = ob
+	r.mu.Unlock()
+
+	go func() {
+		buf := make([]byte, audio.DefaultFrameBytes)
+		for {
+			fr, err := src.ReadFrame(audCtx, buf)
+			if err != nil {
+				return
+			}
+			_ = sess.SendDatagram(protocol.Header{
+				Type:        protocol.FrameTypeAudio,
+				Epoch:       ob.epoch,
+				RouteID:     ob.routeID,
+				Seq:         ob.seq.Add(1),
+				TimestampUS: fr.TimestampUS,
+			}, fr.Data)
+		}
+	}()
+
+	r.logger.Info("audio source route started", "route_id", d.RouteID, "loopback", loopback, "peer_addr", sess.RemoteAddr())
+	_ = r.opts.Control.SendRouteAck(ctx, d.RouteID, d.Epoch, true, sess.RemoteAddr(), int32(sess.RTT().Microseconds()), "")
+	return nil
+}
+
 func (r *unifiedRuntime) reconcileCaptureMode() {
 	if r.opts.HIDSource == nil {
 		return
 	}
 	r.mu.RLock()
-	active := len(r.activeOut) > 0
+	active := false
 	suppressAny := false
 	targets := make([]hid.CaptureTarget, 0, len(r.activeOut))
 	deviceModes := make(map[string]bool) // hidPath -> suppressLocal
 	for _, ob := range r.activeOut {
+		if ob.mediaType == domain.MediaAudio {
+			continue
+		}
+		active = true
 		sup := ob.shareMode == domain.ShareExclusive
 		if sup {
 			suppressAny = true
@@ -698,8 +908,14 @@ func (r *unifiedRuntime) releaseOutboundRoute(routeID uint32, reason string) {
 		delete(r.activeOut, routeID)
 	}
 	r.mu.Unlock()
+	if ob != nil && ob.audioCancel != nil {
+		ob.audioCancel()
+	}
+	if ob != nil && ob.audioSrc != nil {
+		_ = ob.audioSrc.Close()
+	}
 	r.reconcileCaptureMode()
-	if ob != nil && ob.session != nil {
+	if ob != nil && ob.session != nil && ob.mediaType == domain.MediaHID {
 		seq := ob.seq.Add(1)
 		_ = ob.session.SendReliable(context.Background(), protocol.Header{
 			Type:        protocol.FrameTypeCtrl,
@@ -785,7 +1001,7 @@ func (r *unifiedRuntime) outboundForwardLoop(ctx context.Context) {
 			// from the same source host to the same target host never double-injects events.
 			sentPeers := make(map[string]struct{}, len(targets))
 			for _, ob := range targets {
-				if ob.session == nil {
+				if ob.session == nil || ob.mediaType == domain.MediaAudio {
 					continue
 				}
 				peerID := ob.session.PeerNodeID()
@@ -838,6 +1054,14 @@ func (r *unifiedRuntime) handleIncomingFrame(ctx context.Context, peerNodeID str
 		if r.stateGuard != nil {
 			_ = r.stateGuard.ForceReleaseAll()
 		}
+		return
+	}
+	if hdr.Type == protocol.FrameTypeAudio && ir.audioSink != nil {
+		_ = ir.audioSink.WriteFrame(audio.Frame{
+			Seq:         hdr.Seq,
+			TimestampUS: hdr.TimestampUS,
+			Data:        payload,
+		})
 		return
 	}
 	if hdr.Type == protocol.FrameTypeHID && r.stateGuard != nil {

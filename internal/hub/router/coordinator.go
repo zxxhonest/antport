@@ -79,20 +79,32 @@ func (c *coordinator) SetDispatcher(disp CommandDispatcher) {
 	c.dispatcher = disp
 }
 
-func (c *coordinator) resolveSinkForNode(targetNodeID string, mediaType domain.MediaType) (domain.Endpoint, domain.AgentNode, error) {
+func (c *coordinator) resolveEndpointForNode(targetNodeID string, mediaType domain.MediaType, dir domain.Direction) (domain.Endpoint, domain.AgentNode, error) {
 	node, ok := c.reg.GetNode(targetNodeID)
-	if !ok {
+	if !ok || node.Status != domain.NodeOnline {
 		return domain.Endpoint{}, domain.AgentNode{}, fmt.Errorf("%w: node=%s", ErrNodeOffline, targetNodeID)
 	}
-	if node.Status != domain.NodeOnline {
-		return domain.Endpoint{}, domain.AgentNode{}, fmt.Errorf("%w: node=%s", ErrNodeOffline, targetNodeID)
-	}
-	for _, ep := range node.Endpoints {
-		if ep.Direction == domain.DirectionSink && ep.MediaType == mediaType {
-			return ep, node, nil
+	// Prefer an explicit virtual/default loopback endpoint when available.
+	var fallback *domain.Endpoint
+	for i := range node.Endpoints {
+		ep := node.Endpoints[i]
+		if ep.Direction == dir && ep.MediaType == mediaType {
+			if ep.Metadata != nil && ep.Metadata["is_default"] == "true" {
+				return ep, node, nil
+			}
+			if ep.Transport == "AUDIO_LOOPBACK" || ep.Transport == "WIN_SENDINPUT" || ep.Transport == "UINPUT" || ep.Transport == "MAC_CGPOST" {
+				return ep, node, nil
+			}
+			if fallback == nil {
+				cp := ep
+				fallback = &cp
+			}
 		}
 	}
-	return domain.Endpoint{}, domain.AgentNode{}, fmt.Errorf("%w: node=%s has no %s consumer", ErrEndpointNotFound, targetNodeID, mediaType)
+	if fallback != nil {
+		return *fallback, node, nil
+	}
+	return domain.Endpoint{}, domain.AgentNode{}, fmt.Errorf("%w: node=%s has no %s %s endpoint", ErrEndpointNotFound, targetNodeID, mediaType, dir)
 }
 
 func (c *coordinator) CreateRoute(ctx context.Context, in CreateRouteInput) (domain.Route, error) {
@@ -112,10 +124,23 @@ func (c *coordinator) CreateRoute(ctx context.Context, in CreateRouteInput) (dom
 			return domain.Route{}, fmt.Errorf("%w: sink node=%s", ErrNodeOffline, sinkEP.NodeID)
 		}
 	} else if in.TargetNodeID != "" {
-		var err error
-		sinkEP, sinkNode, err = c.resolveSinkForNode(in.TargetNodeID, srcEP.MediaType)
-		if err != nil {
-			return domain.Route{}, err
+		// Support device-centric attachment for BOTH:
+		//   1) SOURCE devices (HID keyboard/mouse, Microphone): deviceHost(SOURCE) -> targetNode(SINK)
+		//   2) SINK devices (Speaker, Headphone, S/PDIF, BT A2DP): targetNode(loopback SOURCE) -> deviceHost(SINK)
+		if srcEP.Direction == domain.DirectionSink {
+			speakerEP, speakerNode := srcEP, srcNode
+			var err error
+			srcEP, srcNode, err = c.resolveEndpointForNode(in.TargetNodeID, speakerEP.MediaType, domain.DirectionSource)
+			if err != nil {
+				return domain.Route{}, err
+			}
+			sinkEP, sinkNode = speakerEP, speakerNode
+		} else {
+			var err error
+			sinkEP, sinkNode, err = c.resolveEndpointForNode(in.TargetNodeID, srcEP.MediaType, domain.DirectionSink)
+			if err != nil {
+				return domain.Route{}, err
+			}
 		}
 	} else {
 		return domain.Route{}, fmt.Errorf("%w: either target_node_id or sink_ref is required", ErrEndpointNotFound)
@@ -259,7 +284,7 @@ func (c *coordinator) SwitchHIDTarget(ctx context.Context, in SwitchRouteInput) 
 
 	resolvedSinkID := in.TargetSinkID
 	if !toLocal && resolvedSinkID == "" && in.TargetNodeID != "" {
-		if ep, _, err := c.resolveSinkForNode(in.TargetNodeID, domain.MediaHID); err == nil {
+		if ep, _, err := c.resolveEndpointForNode(in.TargetNodeID, domain.MediaHID, domain.DirectionSink); err == nil {
 			resolvedSinkID = ep.EndpointID
 		}
 	}

@@ -31,6 +31,22 @@ export interface EndpointDTO {
   metadata?: Record<string, string>
 }
 
+export type AudioTransport = 'BLUETOOTH' | 'USB' | 'SPDIF' | 'HDMI' | 'ANALOG' | 'VIRTUAL'
+
+export interface AudioDeviceDTO {
+  device_id: string
+  name: string
+  role: 'render' | 'capture'
+  category: 'speaker' | 'headphone' | 'microphone' | 'headset'
+  transport: AudioTransport
+  is_default?: boolean
+  connected: boolean
+  sample_rate?: number
+  channels?: number
+  endpoint_id?: string
+  system_path?: string
+}
+
 export interface AgentNodeDTO {
   node_id: string
   name: string
@@ -43,6 +59,7 @@ export interface AgentNodeDTO {
   last_seen_at: string
   endpoints: EndpointDTO[]
   bluetooth_devices?: BTDeviceDTO[]
+  audio_devices?: AudioDeviceDTO[]
 }
 
 export interface RouteDTO {

@@ -84,19 +84,36 @@ type BTDeviceInfo struct {
 	EndpointID    string `json:"endpoint_id,omitempty"`
 }
 
+// AudioDeviceInfo describes an audio playback or capture device discovered on an ant-agent host
+// across Bluetooth, USB, S/PDIF coaxial/optical, HDMI/DP, analog, or virtual transports.
+type AudioDeviceInfo struct {
+	DeviceID   string `json:"device_id"`
+	Name       string `json:"name"`
+	Role       string `json:"role"`      // "render" (speaker/headphone) | "capture" (microphone)
+	Category   string `json:"category"`  // "speaker" | "headphone" | "microphone" | "headset"
+	Transport  string `json:"transport"` // "BLUETOOTH" | "USB" | "SPDIF" | "HDMI" | "ANALOG" | "VIRTUAL"
+	IsDefault  bool   `json:"is_default,omitempty"`
+	Connected  bool   `json:"connected"`
+	SampleRate uint32 `json:"sample_rate,omitempty"`
+	Channels   uint8  `json:"channels,omitempty"`
+	EndpointID string `json:"endpoint_id,omitempty"`
+	SystemPath string `json:"system_path,omitempty"`
+}
+
 // AgentNode represents a physical or virtual host running ant-agent.
 type AgentNode struct {
-	NodeID           string         `json:"node_id"`
-	Name             string         `json:"name"`
-	OSType           OSType         `json:"os_type"`
-	LocationTag      string         `json:"location_tag"`
-	DataPlaneAddrs   []string       `json:"data_plane_addrs"`
-	CertFingerprint  string         `json:"cert_fingerprint"`
-	Status           NodeStatus     `json:"status"`
-	CtrlRTTUS        int32          `json:"ctrl_rtt_us"`
-	LastSeenAt       time.Time      `json:"last_seen_at"`
-	Endpoints        []Endpoint     `json:"endpoints"`
-	BluetoothDevices []BTDeviceInfo `json:"bluetooth_devices,omitempty"`
+	NodeID           string            `json:"node_id"`
+	Name             string            `json:"name"`
+	OSType           OSType            `json:"os_type"`
+	LocationTag      string            `json:"location_tag"`
+	DataPlaneAddrs   []string          `json:"data_plane_addrs"`
+	CertFingerprint  string            `json:"cert_fingerprint"`
+	Status           NodeStatus        `json:"status"`
+	CtrlRTTUS        int32             `json:"ctrl_rtt_us"`
+	LastSeenAt       time.Time         `json:"last_seen_at"`
+	Endpoints        []Endpoint        `json:"endpoints"`
+	BluetoothDevices []BTDeviceInfo    `json:"bluetooth_devices,omitempty"`
+	AudioDevices     []AudioDeviceInfo `json:"audio_devices,omitempty"`
 }
 
 // LogicalDevice anchors a physical peripheral across AP roaming transitions (Phase 3).

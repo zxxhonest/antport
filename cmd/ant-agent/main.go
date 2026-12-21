@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"antport/internal/agent/audio"
 	"antport/internal/agent/bluetooth"
 	"antport/internal/agent/hid"
 	agentrt "antport/internal/agent/runtime"
@@ -199,15 +200,30 @@ func runDevices() {
 	btDevs, err := bluetooth.ScanConnectedDevices()
 	if err != nil {
 		fmt.Printf("[BLUETOOTH]     scan error: %v\n", err)
-		return
-	}
-	if len(btDevs) == 0 {
+	} else if len(btDevs) == 0 {
 		fmt.Println("[BLUETOOTH]     no connected bluetooth devices found")
+	} else {
+		for _, d := range btDevs {
+			fmt.Printf("[BLUETOOTH]     %s  mac=%s  category=%s  connected=%v  hid_path=%s\n",
+				d.Name, d.MAC, d.Category, d.Connected, d.HIDPath)
+		}
+	}
+	audDevs, err := audio.ScanAudioDevices()
+	if err != nil {
+		fmt.Printf("[AUDIO]         scan error: %v\n", err)
 		return
 	}
-	for _, d := range btDevs {
-		fmt.Printf("[BLUETOOTH]     %s  mac=%s  category=%s  connected=%v  hid_path=%s\n",
-			d.Name, d.MAC, d.Category, d.Connected, d.HIDPath)
+	if len(audDevs) == 0 {
+		fmt.Println("[AUDIO]         no audio devices found")
+		return
+	}
+	for _, d := range audDevs {
+		def := ""
+		if d.IsDefault {
+			def = " [DEFAULT]"
+		}
+		fmt.Printf("[AUDIO %-7s] %s  transport=%s  category=%s%s\n",
+			strings.ToUpper(d.Role), d.Name, d.Transport, d.Category, def)
 	}
 }
 

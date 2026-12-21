@@ -21,7 +21,6 @@ const newSlot = ref<HotkeySlotDTO>({
   modifier_profile: 'RAW'
 })
 
-// Concrete attachable devices hosted by nodes OTHER than the selected target node.
 const availableDevices = computed(() => {
   const list: Array<{
     endpoint_id: string
@@ -30,27 +29,45 @@ const availableDevices = computed(() => {
     os_type: string
     name: string
     badge: string
-    is_bt: boolean
+    priority: number
   }> = []
+  const transportMap: Record<string, string> = {
+    AUDIO_BLUETOOTH: '蓝牙音频',
+    AUDIO_USB: 'USB 音频',
+    AUDIO_SPDIF: 'S/PDIF 同轴',
+    AUDIO_HDMI: 'HDMI 音频',
+    AUDIO_ANALOG: '模拟音频',
+    AUDIO_VIRTUAL: '虚拟音频'
+  }
   for (const n of store.nodes) {
     if (n.status !== 'ONLINE') continue
     if (targetNodeId.value && n.node_id === targetNodeId.value) continue
     for (const ep of n.endpoints ?? []) {
-      if (ep.direction !== 'SOURCE') continue
+      if (ep.transport === 'AUDIO_LOOPBACK') continue
+      if (ep.media_type === 'HID' && ep.direction !== 'SOURCE') continue
       const isBT = ep.transport === 'BT_HID' || ep.transport === 'BLE_GATT'
+      const isAudio = ep.media_type === 'AUDIO'
+      let badge = '本机全部键鼠'
+      let priority = 0
+      if (isBT) {
+        badge = '蓝牙外设'
+        priority = 3
+      } else if (isAudio) {
+        badge = `${transportMap[ep.transport] ?? '音频'} · ${ep.direction === 'SOURCE' ? '输入' : '输出'}`
+        priority = 2
+      }
       list.push({
         endpoint_id: ep.endpoint_id,
         node_id: n.node_id,
         node_name: n.name,
         os_type: n.os_type,
         name: ep.name,
-        badge: isBT ? '蓝牙设备' : '本机全部键鼠',
-        is_bt: isBT
+        badge,
+        priority
       })
     }
   }
-  // Put real discovered Bluetooth devices before generic fallback entries.
-  return list.sort((a, b) => Number(b.is_bt) - Number(a.is_bt))
+  return list.sort((a, b) => b.priority - a.priority)
 })
 
 function resolveNodeByEp(epId: string): { node_id: string; name: string; os_type: string } {
@@ -130,130 +147,184 @@ async function removeHotkeySlot(idx: number): Promise<void> {
 
 <template>
   <section>
-    <h1 class="page-title">设备挂载与共享</h1>
-    <p class="page-sub">
-      直接选择「在哪个终端上、以什么模式、使用哪台终端上的设备」——底层驱动接入由 AntPort 自动完成，无需手动映射虚拟设备。
-    </p>
+    <h1 class="page-title">设备挂载</h1>
+    <p class="page-sub">选择使用终端、共享模式与远端设备，底层连接与驱动自动完成。</p>
 
-    <div class="card" style="margin-bottom: 18px">
-      <strong style="display: block; margin-bottom: 12px">挂载远端设备</strong>
-      <div class="form-row" style="gap: 10px">
-        <span style="font-size: 13px; color: var(--text-muted)">在</span>
-        <select v-model="targetNodeId" class="select" style="min-width: 190px">
-          <option value="">选择使用终端...</option>
-          <option v-for="n in store.onlineNodes" :key="n.node_id" :value="n.node_id">
-            {{ n.name }} ({{ n.os_type }})
-          </option>
-        </select>
-        <span style="font-size: 13px; color: var(--text-muted)">上以</span>
-        <select v-model="selectedShareMode" class="select" style="min-width: 165px">
-          <option value="MIRROR">复制（双端同时生效）</option>
-          <option value="EXCLUSIVE">独占（仅该终端生效）</option>
-        </select>
-        <span style="font-size: 13px; color: var(--text-muted)">方式使用</span>
-        <select v-model="selectedDevice" class="select" style="min-width: 260px">
-          <option value="">选择设备...</option>
-          <option v-for="d in availableDevices" :key="d.endpoint_id" :value="d.endpoint_id">
-            {{ d.node_name }} · {{ d.name }} [{{ d.badge }}]
-          </option>
-        </select>
-        <button class="btn btn-primary" @click="attachDevice">挂载使用</button>
+    <!-- Mount Form -->
+    <div class="card" style="margin-bottom: 14px">
+      <div class="section-title"><span>挂载远端设备</span></div>
+
+      <div class="form-grid" style="margin-bottom: 12px">
+        <div class="field">
+          <label class="field-label">1. 使用终端</label>
+          <select v-model="targetNodeId" class="select">
+            <option value="">选择终端...</option>
+            <option v-for="n in store.onlineNodes" :key="n.node_id" :value="n.node_id">
+              {{ n.name }} ({{ n.os_type }})
+            </option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label class="field-label">2. 要使用的远端设备</label>
+          <select v-model="selectedDevice" class="select">
+            <option value="">选择设备...</option>
+            <option v-for="d in availableDevices" :key="d.endpoint_id" :value="d.endpoint_id">
+              {{ d.node_name }} · {{ d.name }} [{{ d.badge }}]
+            </option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label class="field-label">3. 使用模式</label>
+          <div class="segmented" style="width: 100%">
+            <button :class="{ 'active-mirror': selectedShareMode === 'MIRROR' }" @click="selectedShareMode = 'MIRROR'">
+              复制 · 双端生效
+            </button>
+            <button :class="{ 'active-exclusive': selectedShareMode === 'EXCLUSIVE' }" @click="selectedShareMode = 'EXCLUSIVE'">
+              独占 · 仅此终端
+            </button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="field-label">键位策略（可选）</label>
+          <select v-model="selectedProfile" class="select">
+            <option value="RAW">原始键位 (RAW)</option>
+            <option value="MAC_SWAP_CMD_CTRL">Cmd ↔ Ctrl 互换</option>
+          </select>
+        </div>
       </div>
 
-      <div class="form-row" style="margin-top: 10px; font-size: 12px; color: var(--text-muted)">
-        <span>键位策略（可选）：</span>
-        <select v-model="selectedProfile" class="select" style="font-size: 12px; padding: 4px 8px">
-          <option value="RAW">原始键位 (RAW)</option>
-          <option value="MAC_SWAP_CMD_CTRL">Cmd ↔ Ctrl 互换</option>
-        </select>
-      </div>
+      <button class="btn btn-primary btn-block" @click="attachDevice">挂载使用</button>
 
-      <div v-if="opErr" style="margin-top: 10px; font-size: 12px; color: #fca5a5">{{ opErr }}</div>
-      <div v-if="opMsg" style="margin-top: 10px; font-size: 12px; color: var(--ok)">{{ opMsg }}</div>
+      <div v-if="opErr" class="error-banner" style="margin-top: 12px; margin-bottom: 0">{{ opErr }}</div>
+      <div v-if="opMsg" class="notice-ok" style="margin-top: 12px; margin-bottom: 0">{{ opMsg }}</div>
     </div>
 
-    <div class="card" style="margin-bottom: 18px">
-      <strong style="display: block; margin-bottom: 10px">当前已挂载设备</strong>
-      <table>
-        <thead>
-          <tr>
-            <th>ID</th>
-            <th>使用终端</th>
-            <th>使用模式</th>
-            <th>挂载设备（来源）</th>
-            <th>状态 / 直连延迟</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-if="store.routes.length === 0">
-            <td colspan="6" style="text-align: center; color: var(--text-muted); padding: 24px">暂无挂载中的设备</td>
-          </tr>
-          <tr v-for="r in store.routes" :key="r.route_id">
-            <td class="mono">#{{ r.route_id }}</td>
-            <td>
-              <strong>{{ resolveNodeByEp(r.sink_ref).name }}</strong>
-              <span class="badge badge-off" style="margin-left: 6px">{{ resolveNodeByEp(r.sink_ref).os_type }}</span>
-            </td>
-            <td>
-              <span class="badge" :class="r.share_mode === 'MIRROR' ? 'badge-accent' : 'badge-warn'">
-                {{ r.share_mode === 'MIRROR' ? '复制 · 双端生效' : '独占 · 仅此终端' }}
+    <!-- Active Attachments -->
+    <div class="card" style="margin-bottom: 14px">
+      <div class="section-title">
+        <span>当前已挂载设备 ({{ store.routes.length }})</span>
+      </div>
+
+      <div v-if="store.routes.length === 0" class="empty-state">暂无挂载中的设备</div>
+
+      <!-- Desktop Table -->
+      <div v-else class="desktop-only">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>使用终端</th>
+              <th>使用模式</th>
+              <th>挂载设备（来源）</th>
+              <th>状态 / 延迟</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in store.routes" :key="r.route_id">
+              <td class="mono">#{{ r.route_id }}</td>
+              <td>
+                <strong>{{ resolveNodeByEp(r.sink_ref).name }}</strong>
+                <span class="badge badge-off" style="margin-left: 6px">{{ resolveNodeByEp(r.sink_ref).os_type }}</span>
+                <span class="badge" :class="r.media_type === 'AUDIO' ? 'badge-ok' : 'badge-off'" style="margin-left: 4px">
+                  {{ r.media_type }}
+                </span>
+              </td>
+              <td>
+                <span class="badge" :class="r.share_mode === 'MIRROR' ? 'badge-ok' : 'badge-accent'">
+                  {{ r.share_mode === 'MIRROR' ? '复制 · 双端生效' : '独占 · 仅此终端' }}
+                </span>
+              </td>
+              <td>
+                <strong>{{ resolveDeviceName(r.source_ref) }}</strong>
+                <span style="margin-left: 6px; font-size: 12px; color: var(--text-muted)">
+                  来自 {{ resolveNodeByEp(r.source_ref).name }}
+                </span>
+              </td>
+              <td>
+                <span class="badge" :class="r.status === 'ACTIVE' ? 'badge-ok' : 'badge-warn'">{{ r.status }}</span>
+                <span v-if="r.peer_rtt_us" class="mono" style="margin-left: 6px; color: var(--text-muted)">
+                  {{ (r.peer_rtt_us / 1000).toFixed(2) }} ms
+                </span>
+              </td>
+              <td class="row-actions">
+                <button class="btn btn-sm" @click="toggleMode(r)">
+                  切为{{ r.share_mode === 'MIRROR' ? '独占' : '复制' }}
+                </button>
+                <button class="btn btn-danger btn-sm" @click="detachRoute(r.route_id)">卸载释放</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Mobile Card List -->
+      <div v-if="store.routes.length > 0" class="mobile-only">
+        <div v-for="r in store.routes" :key="'m-' + r.route_id" class="sub-card">
+          <div class="route-card-head">
+            <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap">
+              <span class="mono" style="color: var(--text-muted)">#{{ r.route_id }}</span>
+              <span class="badge" :class="r.media_type === 'AUDIO' ? 'badge-ok' : 'badge-off'">{{ r.media_type }}</span>
+              <span class="badge" :class="r.share_mode === 'MIRROR' ? 'badge-ok' : 'badge-accent'">
+                {{ r.share_mode === 'MIRROR' ? '复制' : '独占' }}
               </span>
-            </td>
-            <td>
+            </div>
+            <span class="badge" :class="r.status === 'ACTIVE' ? 'badge-ok' : 'badge-warn'">
+              {{ r.peer_rtt_us ? (r.peer_rtt_us / 1000).toFixed(2) + ' ms' : r.status }}
+            </span>
+          </div>
+
+          <div class="route-card-flow">
+            <div>
               <strong>{{ resolveDeviceName(r.source_ref) }}</strong>
-              <span style="margin-left: 6px; font-size: 12px; color: var(--text-muted)">
-                来自 {{ resolveNodeByEp(r.source_ref).name }}
+              <span style="font-size: 11px; color: var(--text-muted); margin-left: 4px">
+                ({{ resolveNodeByEp(r.source_ref).name }})
               </span>
-            </td>
-            <td>
-              <span class="badge" :class="r.status === 'ACTIVE' ? 'badge-ok' : 'badge-warn'">{{ r.status }}</span>
-              <span v-if="r.peer_rtt_us" class="mono" style="margin-left: 6px; color: var(--text-muted)">
-                {{ (r.peer_rtt_us / 1000).toFixed(2) }} ms
-              </span>
-            </td>
-            <td class="row-actions">
-              <button class="btn" @click="toggleMode(r)">
-                切为{{ r.share_mode === 'MIRROR' ? '独占' : '复制' }}
-              </button>
-              <button class="btn btn-danger" @click="detachRoute(r.route_id)">卸载释放</button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+            </div>
+            <span style="color: var(--text-muted)">→</span>
+            <strong>{{ resolveNodeByEp(r.sink_ref).name }}</strong>
+          </div>
+
+          <div class="route-card-actions">
+            <button class="btn" @click="toggleMode(r)">
+              切为{{ r.share_mode === 'MIRROR' ? '独占' : '复制' }}
+            </button>
+            <button class="btn btn-danger" @click="detachRoute(r.route_id)">卸载释放</button>
+          </div>
+        </div>
+      </div>
     </div>
 
+    <!-- Hotkey Slots -->
     <div class="card">
-      <strong style="display: block; margin-bottom: 10px">全局快捷切换槽位（可选）</strong>
-      <div class="form-row" style="margin-bottom: 12px">
-        <input v-model="newSlot.slot" class="input" style="width: 70px" placeholder="槽位" />
-        <input v-model="newSlot.hotkey" class="input" style="width: 140px" placeholder="Ctrl+Alt+1" />
-        <select v-model="newSlot.target_endpoint_id" class="select" style="min-width: 220px">
+      <div class="section-title"><span>快捷切换槽位（可选）</span></div>
+      <div class="form-grid" style="margin-bottom: 10px">
+        <div class="form-row" style="flex-wrap: nowrap">
+          <input v-model="newSlot.slot" class="input" style="width: 72px" placeholder="槽位" />
+          <input v-model="newSlot.hotkey" class="input" style="flex: 1" placeholder="Ctrl+Alt+1" />
+        </div>
+        <select v-model="newSlot.target_endpoint_id" class="select">
           <option value="">选择目标终端...</option>
           <option v-for="ep in store.sinkEndpoints" :key="ep.endpoint_id" :value="ep.endpoint_id">
             {{ ep.nodeName }} ({{ ep.osType }})
           </option>
         </select>
-        <button class="btn btn-primary" @click="addHotkeySlot">添加槽位</button>
       </div>
-      <table>
-        <thead>
-          <tr>
-            <th>槽位</th>
-            <th>快捷键</th>
-            <th>目标终端</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="(s, idx) in store.hotkeys" :key="s.slot + '-' + idx">
-            <td>{{ s.slot }}</td>
-            <td class="mono">{{ s.hotkey }}</td>
-            <td>{{ resolveNodeByEp(s.target_endpoint_id).name }}</td>
-            <td><button class="btn btn-danger" @click="removeHotkeySlot(idx)">移除</button></td>
-          </tr>
-        </tbody>
-      </table>
+      <button class="btn btn-primary btn-block" style="margin-bottom: 12px" @click="addHotkeySlot">添加槽位</button>
+
+      <div v-for="(s, idx) in store.hotkeys" :key="s.slot + '-' + idx" class="sub-card" style="display: flex; justify-content: space-between; align-items: center; gap: 10px">
+        <div>
+          <span class="badge badge-off" style="margin-right: 6px">槽位 {{ s.slot }}</span>
+          <span class="mono">{{ s.hotkey }}</span>
+          <div style="font-size: 12px; color: var(--text-muted); margin-top: 4px">
+            → {{ resolveNodeByEp(s.target_endpoint_id).name }}
+          </div>
+        </div>
+        <button class="btn btn-danger btn-sm" @click="removeHotkeySlot(idx)">移除</button>
+      </div>
     </div>
   </section>
 </template>
