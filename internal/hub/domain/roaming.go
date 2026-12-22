@@ -1,0 +1,238 @@
+package domain
+
+import (
+	"crypto/rand"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// RoamingTrack selects the protocol-specific cross-AP roaming strategy.
+type RoamingTrack string
+
+const (
+	RoamingTrackBLE     RoamingTrack = "ble_identity_clone"
+	RoamingTrackClassic RoamingTrack = "classic_multi_pair"
+)
+
+// RoamingIdentityMode describes the BLE cluster address negotiation policy.
+type RoamingIdentityMode string
+
+const (
+	RoamingModeAuto          RoamingIdentityMode = "auto"
+	RoamingModeStaticRandom  RoamingIdentityMode = "static_random_optimal"
+	RoamingModeAnchorPublic  RoamingIdentityMode = "anchor_public_clone"
+)
+
+// RoamingDeviceState describes the RF connectivity state of a cluster-owned roaming device.
+type RoamingDeviceState string
+
+const (
+	RoamingStateConnected    RoamingDeviceState = "CONNECTED"
+	RoamingStateStandby      RoamingDeviceState = "STANDBY"
+	RoamingStateHandingOver  RoamingDeviceState = "HANDING_OVER"
+	RoamingStateDisconnected RoamingDeviceState = "DISCONNECTED"
+)
+
+// RoamingAPRole describes an AP node's role for a specific roaming device.
+type RoamingAPRole string
+
+const (
+	RoamingAPActive  RoamingAPRole = "ACTIVE"
+	RoamingAPStandby RoamingAPRole = "STANDBY"
+	RoamingAPReady   RoamingAPRole = "READY"
+	RoamingAPBlocked RoamingAPRole = "BLOCKED"
+	RoamingAPOffline RoamingAPRole = "OFFLINE"
+)
+
+// BLEPolicy configures Track A (BLE identity clone) cluster behavior and hysteresis.
+type BLEPolicy struct {
+	Mode                 RoamingIdentityMode `json:"mode"`
+	ResolvedMode         RoamingIdentityMode `json:"resolved_mode"`
+	ClusterBLEAddr       string              `json:"cluster_ble_addr"`
+	AddrType             string              `json:"addr_type"` // "random" | "public"
+	AnchorNodeID         string              `json:"anchor_node_id,omitempty"`
+	RSSIDropThresholdDBm int32               `json:"rssi_drop_threshold_dbm"`
+	DropHoldSeconds      int                 `json:"drop_hold_seconds"`
+	BidWindowMS          int                 `json:"bid_window_ms"`
+	BlockCooldownSeconds int                 `json:"block_cooldown_seconds"`
+	RoamCooldownSeconds  int                 `json:"roam_cooldown_seconds"`
+}
+
+// ClassicBTPolicy configures Track B (Classic BT multi-pair) sensing and conservative hysteresis.
+type ClassicBTPolicy struct {
+	PreferMultipointStandby bool  `json:"prefer_multipoint_standby"`
+	UseBLERSSISniffing      bool  `json:"use_ble_rssi_sniffing"`
+	RSSISafeFloorDBm        int32 `json:"rssi_safe_floor_dbm"`
+	HysteresisMarginDB      int32 `json:"hysteresis_margin_db"`
+	TriggerHoldSeconds      int   `json:"trigger_hold_seconds"`
+	BlockCooldownSeconds    int   `json:"block_cooldown_seconds"`
+	RoamCooldownSeconds     int   `json:"roam_cooldown_seconds"`
+}
+
+// RoamingClusterConfig is the top-level persisted roaming policy in antportd.
+type RoamingClusterConfig struct {
+	BLEPolicy       BLEPolicy           `json:"ble_policy"`
+	ClassicBTPolicy ClassicBTPolicy     `json:"classic_bt_policy"`
+	RoomTopology    map[string][]string `json:"room_topology"`
+}
+
+// DefaultRoamingClusterConfig builds recommended defaults aligned with bluetooth_roaming_design.md.
+func DefaultRoamingClusterConfig() RoamingClusterConfig {
+	return RoamingClusterConfig{
+		BLEPolicy: BLEPolicy{
+			Mode:                 RoamingModeAuto,
+			ResolvedMode:         RoamingModeStaticRandom,
+			ClusterBLEAddr:       GenerateStaticRandomMAC(),
+			AddrType:             "random",
+			RSSIDropThresholdDBm: -78,
+			DropHoldSeconds:      3,
+			BidWindowMS:          100,
+			BlockCooldownSeconds: 8,
+			RoamCooldownSeconds:  15,
+		},
+		ClassicBTPolicy: ClassicBTPolicy{
+			PreferMultipointStandby: true,
+			UseBLERSSISniffing:      true,
+			RSSISafeFloorDBm:        -72,
+			HysteresisMarginDB:      12,
+			TriggerHoldSeconds:      5,
+			BlockCooldownSeconds:    10,
+			RoamCooldownSeconds:     20,
+		},
+		RoomTopology: make(map[string][]string),
+	}
+}
+
+// GenerateStaticRandomMAC returns a valid 48-bit BLE Static Random Address (MSBs == 11,
+// first nibble in C/D/E/F, lower 46 bits neither all 0 nor all 1).
+func GenerateStaticRandomMAC() string {
+	var b [6]byte
+	for {
+		if _, err := rand.Read(b[:]); err != nil {
+			b = [6]byte{0xC2, 0x4A, 0x7E, 0x91, 0x3B, 0x05}
+			break
+		}
+		b[0] = (b[0] & 0x3F) | 0xC0
+		allZero := (b[0]&0x3F) == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 0 && b[5] == 0
+		allOne := (b[0]&0x3F) == 0x3F && b[1] == 0xFF && b[2] == 0xFF && b[3] == 0xFF && b[4] == 0xFF && b[5] == 0xFF
+		if !allZero && !allOne {
+			break
+		}
+	}
+	return fmt.Sprintf("%02X:%02X:%02X:%02X:%02X:%02X", b[0], b[1], b[2], b[3], b[4], b[5])
+}
+
+// NormalizeMAC standardizes MAC strings (uppercase, colon-separated) across Linux/Windows/macOS.
+func NormalizeMAC(mac string) string {
+	s := strings.ToUpper(strings.TrimSpace(mac))
+	s = strings.ReplaceAll(s, "-", ":")
+	if !strings.Contains(s, ":") && len(s) == 12 {
+		return fmt.Sprintf("%s:%s:%s:%s:%s:%s", s[0:2], s[2:4], s[4:6], s[6:8], s[8:10], s[10:12])
+	}
+	return s
+}
+
+// RoamingDeviceIDForMAC produces a deterministic cluster-wide identifier for a roaming MAC.
+func RoamingDeviceIDForMAC(mac string) string {
+	hex := strings.ToLower(strings.ReplaceAll(NormalizeMAC(mac), ":", ""))
+	if hex == "" {
+		return "roam_unknown"
+	}
+	return "roam_" + hex
+}
+
+// RoamingAPState tracks one AP node's eligibility, role, and signal strength for a roaming device.
+type RoamingAPState struct {
+	NodeID          string        `json:"node_id"`
+	NodeName        string        `json:"node_name"`
+	LocationTag     string        `json:"location_tag,omitempty"`
+	Role            RoamingAPRole `json:"role"`
+	Online          bool          `json:"online"`
+	RssiDBm         int32         `json:"rssi_dbm,omitempty"`
+	FilteredRssiDBm int32         `json:"filtered_rssi_dbm,omitempty"`
+	HasRSSI         bool          `json:"has_rssi,omitempty"`
+	KeySynced       bool          `json:"key_synced"`
+	Paired          bool          `json:"paired"`
+	EndpointID      string        `json:"endpoint_id,omitempty"`
+	LastSeenAt      *time.Time    `json:"last_seen_at,omitempty"`
+}
+
+// RoamingConsumerBinding describes a terminal currently consuming a cluster-owned roaming device.
+// RouteID == 0 indicates either local consumption on the active AP host ("LOCAL") or a simulated binding ("SIMULATED").
+type RoamingConsumerBinding struct {
+	RouteID          uint32          `json:"route_id"`
+	Epoch            uint16          `json:"epoch"`
+	ConsumerNodeID   string          `json:"consumer_node_id"`
+	ConsumerNodeName string          `json:"consumer_node_name"`
+	ConsumerOS       OSType          `json:"consumer_os"`
+	ShareMode        ShareMode       `json:"share_mode"`
+	ModifierProfile  ModifierProfile `json:"modifier_profile"`
+	Status           string          `json:"status"` // "PENDING" | "ACTIVE" | "SWITCHING" | "SUSPENDED" | "LOCAL" | "SIMULATED"
+	PeerRTTUS        int32           `json:"peer_rtt_us,omitempty"`
+}
+
+// RoamingCapabilities summarizes RF capabilities relevant to Track B sensing priority.
+type RoamingCapabilities struct {
+	Multipoint     bool `json:"multipoint"`
+	DualModeBLEAdv bool `json:"dual_mode_ble_adv"`
+}
+
+// BLEBondingStateRef exposes non-secret metadata references for Track A synced bonding state.
+type BLEBondingStateRef struct {
+	AddrType         string `json:"addr_type"`
+	LTKEncryptedRef  string `json:"ltk_encrypted_ref,omitempty"`
+	IRKEncryptedRef  string `json:"irk_encrypted_ref,omitempty"`
+	GATTCacheVersion int    `json:"gatt_cache_version"`
+}
+
+// RoamingDevice is a first-class, cluster-owned peripheral decoupled from any single AgentNode.
+// Its RF ingress plane (SupportedAPs / ActiveAPNodeID) and consumer plane (ConsumerBindings)
+// evolve independently.
+type RoamingDevice struct {
+	DeviceID         string                   `json:"device_id"`
+	DeviceMAC        string                   `json:"device_mac"`
+	Name             string                   `json:"name"`
+	Category         string                   `json:"category"` // "keyboard" | "mouse" | "combo" | "hid" | "headphone" | "speaker" | "headset" | "microphone" | "audio"
+	MediaType        MediaType                `json:"media_type"`
+	RoamingTrack     RoamingTrack             `json:"roaming_track"`
+	State            RoamingDeviceState       `json:"state"`
+	ActiveAPNodeID   string                   `json:"active_ap_node_id"`
+	StandbyAPNodeID  string                   `json:"standby_ap_node_id,omitempty"`
+	SupportedAPs     []RoamingAPState         `json:"supported_aps"`
+	ConsumerBindings []RoamingConsumerBinding `json:"consumer_bindings"`
+	Capabilities     RoamingCapabilities      `json:"capabilities"`
+	BLEBondingState  *BLEBondingStateRef      `json:"ble_bonding_state,omitempty"`
+	Simulated        bool                     `json:"simulated,omitempty"`
+	LastHandoverAt   *time.Time               `json:"last_handover_at,omitempty"`
+	UpdatedAt        time.Time                `json:"updated_at"`
+}
+
+// Clone deep-copies slice and pointer fields of RoamingDevice.
+func (d RoamingDevice) Clone() RoamingDevice {
+	if d.SupportedAPs != nil {
+		aps := make([]RoamingAPState, len(d.SupportedAPs))
+		for i, ap := range d.SupportedAPs {
+			if ap.LastSeenAt != nil {
+				t := *ap.LastSeenAt
+				ap.LastSeenAt = &t
+			}
+			aps[i] = ap
+		}
+		d.SupportedAPs = aps
+	}
+	if d.ConsumerBindings != nil {
+		bs := make([]RoamingConsumerBinding, len(d.ConsumerBindings))
+		copy(bs, d.ConsumerBindings)
+		d.ConsumerBindings = bs
+	}
+	if d.BLEBondingState != nil {
+		st := *d.BLEBondingState
+		d.BLEBondingState = &st
+	}
+	if d.LastHandoverAt != nil {
+		t := *d.LastHandoverAt
+		d.LastHandoverAt = &t
+	}
+	return d
+}

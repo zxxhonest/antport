@@ -16,6 +16,7 @@ import (
 
 	"antport/internal/hub/domain"
 	"antport/internal/hub/registry"
+	"antport/internal/hub/roaming"
 	"antport/internal/hub/router"
 	"antport/internal/hub/store"
 	"antport/internal/security"
@@ -35,6 +36,7 @@ type Options struct {
 	Registry       registry.Registry
 	Coordinator    router.Coordinator
 	Dispatcher     router.CommandDispatcher
+	Roaming        roaming.Orchestrator
 	Repo           store.Repository
 	Broadcaster    EventBroadcaster
 	Logger         *slog.Logger
@@ -72,6 +74,11 @@ func NewServer(opts Options) Server {
 	mux.HandleFunc("/api/v1/routes/", s.handleRouteByID)
 	mux.HandleFunc("/api/v1/hotkeys", s.handleHotkeys)
 	mux.HandleFunc("/api/v1/tokens", s.handleTokens)
+	mux.HandleFunc("/api/v1/roaming/config", s.handleRoamingConfig)
+	mux.HandleFunc("/api/v1/roaming/devices", s.handleRoamingDevices)
+	mux.HandleFunc("/api/v1/roaming/devices/onboard", s.handleRoamingOnboard)
+	mux.HandleFunc("/api/v1/roaming/devices/", s.handleRoamingDeviceByID)
+	mux.HandleFunc("/api/v1/roaming/rssi", s.handleRoamingRSSI)
 	mux.HandleFunc("/ws/v1/events", s.opts.Broadcaster.ServeWS)
 	mux.Handle("/", s.spaHandler())
 
@@ -103,10 +110,17 @@ func (s *httpServer) Start(ctx context.Context) error {
 					if !ok {
 						return
 					}
+					if s.opts.Roaming != nil {
+						s.opts.Roaming.HandleNodeEvent(ctx, evt)
+					}
+					payload := evt.Payload
+					if node, ok := payload.(domain.AgentNode); ok {
+						payload = s.sanitizeNode(node)
+					}
 					s.opts.Broadcaster.Publish(EventMessage{
 						Type:      evt.Type,
 						Timestamp: evt.Timestamp.Format(time.RFC3339Nano),
-						Payload:   evt.Payload,
+						Payload:   payload,
 					})
 				}
 			}
@@ -137,12 +151,17 @@ func (s *httpServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 			online++
 		}
 	}
+	roamingCount := 0
+	if s.opts.Roaming != nil {
+		roamingCount = len(s.opts.Roaming.ListDevices())
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":       "ok",
-		"version":      version.Get(),
-		"nodes_total":  len(nodes),
-		"nodes_online": online,
-		"routes_total": len(s.opts.Coordinator.ListRoutes()),
+		"status":                "ok",
+		"version":               version.Get(),
+		"nodes_total":           len(nodes),
+		"nodes_online":          online,
+		"routes_total":          len(s.opts.Coordinator.ListRoutes()),
+		"roaming_devices_total": roamingCount,
 	})
 }
 
@@ -152,6 +171,9 @@ func (s *httpServer) handleNodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nodes := s.opts.Registry.ListNodes()
+	for i := range nodes {
+		nodes[i] = s.sanitizeNode(nodes[i])
+	}
 	writeJSON(w, http.StatusOK, nodes)
 }
 
@@ -168,7 +190,7 @@ func (s *httpServer) handleNodeByID(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "node not found", http.StatusNotFound)
 			return
 		}
-		writeJSON(w, http.StatusOK, node)
+		writeJSON(w, http.StatusOK, s.sanitizeNode(node))
 	case http.MethodDelete:
 		node, ok := s.opts.Registry.GetNode(nodeID)
 		if !ok {
@@ -345,6 +367,194 @@ func (s *httpServer) handleTokens(w http.ResponseWriter, r *http.Request) {
 		"token":      tok.Token,
 		"expires_at": tok.ExpiresAt.Format(time.RFC3339),
 		"hub_addr":   s.opts.HubAdvertise,
+	})
+}
+
+func (s *httpServer) sanitizeNode(node domain.AgentNode) domain.AgentNode {
+	if s.opts.Roaming == nil {
+		return node
+	}
+	return roaming.StripRoamingDevicesFromNode(node, s.opts.Roaming.RoamingMACSet())
+}
+
+func (s *httpServer) requireRoaming(w http.ResponseWriter) bool {
+	if s.opts.Roaming == nil {
+		http.Error(w, "roaming orchestrator not configured", http.StatusServiceUnavailable)
+		return false
+	}
+	return true
+}
+
+func writeRoamingErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, roaming.ErrDeviceNotFound):
+		http.Error(w, err.Error(), http.StatusNotFound)
+	case errors.Is(err, roaming.ErrInvalidMAC):
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	case errors.Is(err, roaming.ErrAPNotSupported),
+		errors.Is(err, roaming.ErrAPEndpointMissing),
+		errors.Is(err, roaming.ErrConsumerNodeOffline),
+		errors.Is(err, roaming.ErrHandoverNotReady):
+		http.Error(w, err.Error(), http.StatusConflict)
+	default:
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	}
+}
+
+func (s *httpServer) handleRoamingConfig(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRoaming(w) {
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, s.opts.Roaming.GetConfig())
+	case http.MethodPut:
+		var cfg domain.RoamingClusterConfig
+		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+			http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		updated, err := s.opts.Roaming.UpdateConfig(r.Context(), cfg)
+		if err != nil {
+			writeRoamingErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *httpServer) handleRoamingDevices(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRoaming(w) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.opts.Roaming.ListDevices())
+}
+
+func (s *httpServer) handleRoamingOnboard(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRoaming(w) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req roaming.OnboardRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	dev, err := s.opts.Roaming.OnboardDevice(r.Context(), req)
+	if err != nil {
+		writeRoamingErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, dev)
+}
+
+func (s *httpServer) handleRoamingDeviceByID(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRoaming(w) {
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/roaming/devices/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		http.NotFound(w, r)
+		return
+	}
+	deviceID := parts[0]
+
+	if len(parts) == 1 {
+		switch r.Method {
+		case http.MethodGet:
+			dev, ok := s.opts.Roaming.GetDevice(deviceID)
+			if !ok {
+				http.Error(w, roaming.ErrDeviceNotFound.Error(), http.StatusNotFound)
+				return
+			}
+			writeJSON(w, http.StatusOK, dev)
+		case http.MethodDelete:
+			if err := s.opts.Roaming.RemoveDevice(r.Context(), deviceID); err != nil {
+				writeRoamingErr(w, err)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+		return
+	}
+
+	if len(parts) == 2 && parts[1] == "assign" {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req roaming.AssignConsumerRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		dev, err := s.opts.Roaming.AssignConsumer(r.Context(), deviceID, req)
+		if err != nil {
+			writeRoamingErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, dev)
+		return
+	}
+
+	if len(parts) == 2 && parts[1] == "handover" {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			TargetAPNodeID string `json:"target_ap_node_id"`
+			Reason         string `json:"reason,omitempty"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		dev, err := s.opts.Roaming.HandoverDevice(r.Context(), deviceID, req.TargetAPNodeID, req.Reason)
+		if err != nil {
+			writeRoamingErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, dev)
+		return
+	}
+
+	http.NotFound(w, r)
+}
+
+func (s *httpServer) handleRoamingRSSI(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRoaming(w) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var obs []roaming.RssiObservation
+	if err := json.NewDecoder(r.Body).Decode(&obs); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	decisions, err := s.opts.Roaming.IngestRSSI(r.Context(), obs)
+	if err != nil {
+		writeRoamingErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"ingested":  len(obs),
+		"decisions": decisions,
 	})
 }
 

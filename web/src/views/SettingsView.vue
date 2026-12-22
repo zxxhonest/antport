@@ -1,17 +1,48 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { antportApi } from '@/api/client'
-import type { EnrollmentTokenDTO } from '@/api/types'
+import type { EnrollmentTokenDTO, RoamingClusterConfigDTO } from '@/api/types'
+import { useTopologyStore } from '@/stores/topology'
+
+const store = useTopologyStore()
 
 const ttl = ref(600)
 const token = ref<EnrollmentTokenDTO | null>(null)
 const copied = ref(false)
 const copyErr = ref('')
 
+const roamDraft = ref<RoamingClusterConfigDTO | null>(null)
+const roamMsg = ref('')
+const roamErr = ref('')
+
+watch(
+  () => store.roamingConfig,
+  (cfg) => {
+    if (cfg && !roamDraft.value) {
+      roamDraft.value = JSON.parse(JSON.stringify(cfg)) as RoamingClusterConfigDTO
+    }
+  },
+  { immediate: true }
+)
+
 async function generateToken(): Promise<void> {
   copied.value = false
   copyErr.value = ''
   token.value = await antportApi.createEnrollmentToken(ttl.value)
+}
+
+async function saveRoamingPolicy(): Promise<void> {
+  if (!roamDraft.value) return
+  roamMsg.value = ''
+  roamErr.value = ''
+  try {
+    const saved = await antportApi.saveRoamingConfig(roamDraft.value)
+    store.roamingConfig = saved
+    roamDraft.value = JSON.parse(JSON.stringify(saved)) as RoamingClusterConfigDTO
+    roamMsg.value = '漫游集群策略已保存并持久化。'
+  } catch (e) {
+    roamErr.value = e instanceof Error ? e.message : String(e)
+  }
 }
 
 async function copyJoinCmd(): Promise<void> {
@@ -43,9 +74,9 @@ async function copyJoinCmd(): Promise<void> {
 <template>
   <section>
     <h1 class="page-title">系统设置</h1>
-    <p class="page-sub">AntPort 内置轻量 ECDSA Root CA，新终端使用一次性口令即可完成免配证书入网。</p>
+    <p class="page-sub">AntPort 内置轻量 ECDSA Root CA，同时管理全屋蓝牙漫游集群策略。</p>
 
-    <div class="card" style="max-width: 720px">
+    <div class="card" style="max-width: 760px; margin-bottom: 16px">
       <div class="section-title"><span>生成终端入网口令</span></div>
 
       <div class="field" style="margin-bottom: 12px">
@@ -68,6 +99,82 @@ async function copyJoinCmd(): Promise<void> {
         <button class="btn btn-block" @click="copyJoinCmd">{{ copied ? '已复制命令' : '复制入网命令' }}</button>
         <div v-if="copyErr" style="margin-top: 8px; font-size: 12px; color: #fca5a5">{{ copyErr }}</div>
       </div>
+    </div>
+
+    <!-- Cluster Roaming Policy -->
+    <div v-if="roamDraft" class="card" style="max-width: 760px">
+      <div class="section-title">
+        <span>蓝牙漫游集群策略</span>
+        <span class="badge badge-accent">{{ roamDraft.ble_policy.resolved_mode }}</span>
+      </div>
+
+      <div v-if="roamErr" class="error-banner">{{ roamErr }}</div>
+      <div v-if="roamMsg" class="notice-ok">{{ roamMsg }}</div>
+
+      <div class="field-label" style="margin-bottom: 8px; font-weight: 600">轨道 A · BLE 伪装认证策略</div>
+      <div class="form-grid" style="margin-bottom: 14px">
+        <div class="field">
+          <label class="field-label">地址协商模式</label>
+          <select v-model="roamDraft.ble_policy.mode" class="select">
+            <option value="auto">自动协商 (auto)</option>
+            <option value="static_random_optimal">最优全可控 Static Random</option>
+            <option value="anchor_public_clone">混合兼容 Anchor Public</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label">集群虚拟 BLE 地址</label>
+          <input v-model="roamDraft.ble_policy.cluster_ble_addr" class="input mono" />
+        </div>
+        <div class="field">
+          <label class="field-label">掉线触发阈值 (dBm)</label>
+          <input v-model.number="roamDraft.ble_policy.rssi_drop_threshold_dbm" type="number" class="input" />
+        </div>
+        <div class="field">
+          <label class="field-label">竞价窗口 (ms)</label>
+          <input v-model.number="roamDraft.ble_policy.bid_window_ms" type="number" class="input" />
+        </div>
+        <div class="field">
+          <label class="field-label">防回弹拉黑冷却 (s)</label>
+          <input v-model.number="roamDraft.ble_policy.block_cooldown_seconds" type="number" class="input" />
+        </div>
+        <div class="field">
+          <label class="field-label">漫游保护冷却 (s)</label>
+          <input v-model.number="roamDraft.ble_policy.roam_cooldown_seconds" type="number" class="input" />
+        </div>
+      </div>
+
+      <div class="field-label" style="margin-bottom: 8px; font-weight: 600">轨道 B · 经典蓝牙多配对保守策略</div>
+      <div class="form-grid" style="margin-bottom: 12px">
+        <div class="field">
+          <label class="field-label">安全信号底线 (dBm)</label>
+          <input v-model.number="roamDraft.classic_bt_policy.rssi_safe_floor_dbm" type="number" class="input" />
+        </div>
+        <div class="field">
+          <label class="field-label">切换滞回差值 (dB)</label>
+          <input v-model.number="roamDraft.classic_bt_policy.hysteresis_margin_db" type="number" class="input" />
+        </div>
+        <div class="field">
+          <label class="field-label">持续保持时间 (s)</label>
+          <input v-model.number="roamDraft.classic_bt_policy.trigger_hold_seconds" type="number" class="input" />
+        </div>
+        <div class="field">
+          <label class="field-label">防回弹拉黑冷却 (s)</label>
+          <input v-model.number="roamDraft.classic_bt_policy.block_cooldown_seconds" type="number" class="input" />
+        </div>
+      </div>
+
+      <div style="display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 14px; font-size: 13px">
+        <label style="display: inline-flex; align-items: center; gap: 6px; cursor: pointer">
+          <input v-model="roamDraft.classic_bt_policy.prefer_multipoint_standby" type="checkbox" />
+          优先启用 Multipoint 双连待机（近似零断流）
+        </label>
+        <label style="display: inline-flex; align-items: center; gap: 6px; cursor: pointer">
+          <input v-model="roamDraft.classic_bt_policy.use_ble_rssi_sniffing" type="checkbox" />
+          启用双模 BLE IRK 被动测距
+        </label>
+      </div>
+
+      <button class="btn btn-primary btn-block" @click="saveRoamingPolicy">保存漫游策略</button>
     </div>
   </section>
 </template>

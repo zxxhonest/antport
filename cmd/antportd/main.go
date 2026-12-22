@@ -21,6 +21,7 @@ import (
 	"antport/internal/hub/control"
 	"antport/internal/hub/domain"
 	"antport/internal/hub/registry"
+	"antport/internal/hub/roaming"
 	"antport/internal/hub/router"
 	"antport/internal/hub/store"
 	"antport/internal/security"
@@ -118,7 +119,11 @@ func runServe(args []string) error {
 	broadcaster := api.NewEventBroadcaster()
 
 	var coord router.Coordinator
+	var roamMgr roaming.Orchestrator
 	onRouteEvent := func(evtType string, rt domain.Route) {
+		if roamMgr != nil {
+			roamMgr.HandleRouteEvent(ctx, evtType, rt)
+		}
 		broadcaster.Publish(api.EventMessage{
 			Type:      evtType,
 			Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
@@ -126,6 +131,28 @@ func runServe(args []string) error {
 		})
 	}
 	coord = router.NewCoordinator(reg, repo, nil, onRouteEvent, logger)
+	roamMgr = roaming.NewManager(roaming.Options{
+		Registry:    reg,
+		Repo:        repo,
+		Coordinator: coord,
+		OnEvent: func(evtType string, payload any) {
+			broadcaster.Publish(api.EventMessage{
+				Type:      evtType,
+				Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+				Payload:   payload,
+			})
+		},
+		OnNodeRefresh: func(nodeID string) {
+			if node, ok := reg.GetNode(nodeID); ok {
+				broadcaster.Publish(api.EventMessage{
+					Type:      "endpoint.updated",
+					Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+					Payload:   roaming.StripRoamingDevicesFromNode(node, roamMgr.RoamingMACSet()),
+				})
+			}
+		},
+		Logger: logger,
+	})
 	ctrlSrv := control.NewServer(cfg.GRPCListen, ca, reg, coord, repo, logger)
 	type dispatcherSetter interface {
 		SetDispatcher(router.CommandDispatcher)
@@ -148,6 +175,7 @@ func runServe(args []string) error {
 		Registry:       reg,
 		Coordinator:    coord,
 		Dispatcher:     ctrlSrv,
+		Roaming:        roamMgr,
 		Repo:           repo,
 		Broadcaster:    broadcaster,
 		Logger:         logger,

@@ -419,6 +419,9 @@ func (c *coordinator) HandoverSource(ctx context.Context, routeID uint32, newSou
 	if !ok {
 		return domain.Route{}, fmt.Errorf("%w: new_source=%s", ErrEndpointNotFound, newSourceEndpointID)
 	}
+	if newSrcNode.Status != domain.NodeOnline {
+		return domain.Route{}, fmt.Errorf("%w: new_source node=%s", ErrNodeOffline, newSrcNode.NodeID)
+	}
 	token, err := newSessionToken()
 	if err != nil {
 		return domain.Route{}, err
@@ -430,6 +433,8 @@ func (c *coordinator) HandoverSource(ctx context.Context, routeID uint32, newSou
 		c.mu.Unlock()
 		return domain.Route{}, ErrRouteNotFound
 	}
+	oldSourceRef := rt.SourceRef
+	oldEpoch := rt.Epoch
 	c.nextEpoch++
 	rt.Epoch = c.nextEpoch
 	rt.SourceRef = newSrcEP.EndpointID
@@ -439,6 +444,11 @@ func (c *coordinator) HandoverSource(ctx context.Context, routeID uint32, newSou
 	disp := c.dispatcher
 	c.mu.Unlock()
 
+	srcHIDPath := ""
+	if newSrcEP.Metadata != nil {
+		srcHIDPath = newSrcEP.Metadata["hid_path"]
+	}
+
 	if disp != nil {
 		if sinkEP, ok := c.reg.GetEndpoint(rt.SinkRef); ok {
 			_ = disp.SendRouteCommand(ctx, RouteCommand{
@@ -447,16 +457,17 @@ func (c *coordinator) HandoverSource(ctx context.Context, routeID uint32, newSou
 				RouteID:         rt.RouteID,
 				Epoch:           rt.Epoch,
 				LocalEndpointID: sinkEP.EndpointID,
+				SourceDeviceID:  newSrcEP.DeviceID,
+				SourceHIDPath:   srcHIDPath,
 				MediaType:       rt.MediaType,
 				LocalDirection:  domain.DirectionSink,
+				ShareMode:       rt.ShareMode,
 				PeerNodeID:      newSrcNode.NodeID,
 				PeerAddrs:       newSrcNode.DataPlaneAddrs,
 				PeerFingerprint: newSrcNode.CertFingerprint,
 				SessionToken:    token,
 				ModifierProfile: rt.ModifierProfile,
 			})
-		}
-		if sinkEP, ok := c.reg.GetEndpoint(rt.SinkRef); ok {
 			if sinkNode, ok := c.reg.GetNode(sinkEP.NodeID); ok {
 				_ = disp.SendRouteCommand(ctx, RouteCommand{
 					TargetNodeID:    newSrcNode.NodeID,
@@ -464,8 +475,11 @@ func (c *coordinator) HandoverSource(ctx context.Context, routeID uint32, newSou
 					RouteID:         rt.RouteID,
 					Epoch:           rt.Epoch,
 					LocalEndpointID: newSrcEP.EndpointID,
+					SourceDeviceID:  newSrcEP.DeviceID,
+					SourceHIDPath:   srcHIDPath,
 					MediaType:       rt.MediaType,
 					LocalDirection:  domain.DirectionSource,
+					ShareMode:       rt.ShareMode,
 					PeerNodeID:      sinkNode.NodeID,
 					PeerAddrs:       sinkNode.DataPlaneAddrs,
 					PeerFingerprint: sinkNode.CertFingerprint,
@@ -473,6 +487,108 @@ func (c *coordinator) HandoverSource(ctx context.Context, routeID uint32, newSou
 					ModifierProfile: rt.ModifierProfile,
 				})
 			}
+		}
+		// Stop the previous AP source so it releases grab and stops streaming old-epoch frames.
+		if oldSrcEP, ok := c.reg.GetEndpoint(oldSourceRef); ok && oldSrcEP.NodeID != newSrcNode.NodeID {
+			_ = disp.SendRouteCommand(ctx, RouteCommand{
+				TargetNodeID:    oldSrcEP.NodeID,
+				Action:          "STOP",
+				RouteID:         rt.RouteID,
+				Epoch:           oldEpoch,
+				LocalEndpointID: oldSrcEP.EndpointID,
+				MediaType:       rt.MediaType,
+				LocalDirection:  domain.DirectionSource,
+			})
+		}
+	}
+
+	if c.repo != nil {
+		_ = c.repo.SaveRoute(ctx, rt)
+	}
+	c.emit("route.updated", rt)
+	return rt, nil
+}
+
+func (c *coordinator) HandoverSink(ctx context.Context, routeID uint32, newSinkEndpointID string) (domain.Route, error) {
+	newSinkEP, ok := c.reg.GetEndpoint(newSinkEndpointID)
+	if !ok {
+		return domain.Route{}, fmt.Errorf("%w: new_sink=%s", ErrEndpointNotFound, newSinkEndpointID)
+	}
+	newSinkNode, ok := c.reg.GetNode(newSinkEP.NodeID)
+	if !ok || newSinkNode.Status != domain.NodeOnline {
+		return domain.Route{}, fmt.Errorf("%w: new_sink node=%s", ErrNodeOffline, newSinkEP.NodeID)
+	}
+	token, err := newSessionToken()
+	if err != nil {
+		return domain.Route{}, err
+	}
+
+	c.mu.Lock()
+	rt, exists := c.routes[routeID]
+	if !exists {
+		c.mu.Unlock()
+		return domain.Route{}, ErrRouteNotFound
+	}
+	oldSinkRef := rt.SinkRef
+	oldEpoch := rt.Epoch
+	c.nextEpoch++
+	rt.Epoch = c.nextEpoch
+	rt.SinkRef = newSinkEP.EndpointID
+	rt.Status = domain.RouteSwitching
+	rt.UpdatedAt = time.Now().UTC()
+	c.routes[routeID] = rt
+	disp := c.dispatcher
+	c.mu.Unlock()
+
+	if disp != nil {
+		srcEP, srcOK := c.reg.GetEndpoint(rt.SourceRef)
+		if srcOK {
+			if srcNode, ok := c.reg.GetNode(srcEP.NodeID); ok {
+				// 1. Open playback on new AP sink first (Make-Before-Break for audio).
+				_ = disp.SendRouteCommand(ctx, RouteCommand{
+					TargetNodeID:    newSinkNode.NodeID,
+					Action:          "START",
+					RouteID:         rt.RouteID,
+					Epoch:           rt.Epoch,
+					LocalEndpointID: newSinkEP.EndpointID,
+					MediaType:       rt.MediaType,
+					LocalDirection:  domain.DirectionSink,
+					ShareMode:       rt.ShareMode,
+					PeerNodeID:      srcNode.NodeID,
+					PeerAddrs:       srcNode.DataPlaneAddrs,
+					PeerFingerprint: srcNode.CertFingerprint,
+					SessionToken:    token,
+					ModifierProfile: rt.ModifierProfile,
+				})
+				// 2. Redirect consumer loopback source to the new AP sink.
+				_ = disp.SendRouteCommand(ctx, RouteCommand{
+					TargetNodeID:    srcEP.NodeID,
+					Action:          "HANDOVER",
+					RouteID:         rt.RouteID,
+					Epoch:           rt.Epoch,
+					LocalEndpointID: srcEP.EndpointID,
+					MediaType:       rt.MediaType,
+					LocalDirection:  domain.DirectionSource,
+					ShareMode:       rt.ShareMode,
+					PeerNodeID:      newSinkNode.NodeID,
+					PeerAddrs:       newSinkNode.DataPlaneAddrs,
+					PeerFingerprint: newSinkNode.CertFingerprint,
+					SessionToken:    token,
+					ModifierProfile: rt.ModifierProfile,
+				})
+			}
+		}
+		// 3. Stop previous AP sink cleanly.
+		if oldSinkEP, ok := c.reg.GetEndpoint(oldSinkRef); ok && oldSinkEP.NodeID != newSinkNode.NodeID {
+			_ = disp.SendRouteCommand(ctx, RouteCommand{
+				TargetNodeID:    oldSinkEP.NodeID,
+				Action:          "STOP",
+				RouteID:         rt.RouteID,
+				Epoch:           oldEpoch,
+				LocalEndpointID: oldSinkEP.EndpointID,
+				MediaType:       rt.MediaType,
+				LocalDirection:  domain.DirectionSink,
+			})
 		}
 	}
 

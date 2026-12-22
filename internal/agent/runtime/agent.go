@@ -468,7 +468,7 @@ func (r *unifiedRuntime) scanAudioOnce() (changed bool, devs []domain.AudioDevic
 	if r.opts.Config.MockHID {
 		return false, nil, nil
 	}
-	rawDevs, err := audio.ScanAudioDevices()
+	rawDevs, err := audio.ScanAudioDevicesWithOptions(r.opts.Config.IncludeVirtual)
 	if err != nil {
 		return false, nil, nil
 	}

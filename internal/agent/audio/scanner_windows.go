@@ -69,6 +69,11 @@ var (
 		FmtID: comGUID{0xA45C254E, 0xDF1C, 0x4EFD, [8]byte{0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0}},
 		PID:   24,
 	}
+	// PKEY_Device_InstanceId {B3F8FA53-0004-438E-9003-51A46E139BFC}, 2
+	pkeyDeviceInstanceID = propertyKey{
+		FmtID: comGUID{0xB3F8FA53, 0x0004, 0x438E, [8]byte{0x90, 0x03, 0x51, 0xA4, 0x6E, 0x13, 0x9B, 0xFC}},
+		PID:   2,
+	}
 	// PKEY_AudioEndpoint_FormFactor {1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E}, 0
 	pkeyFormFactor = propertyKey{
 		FmtID: comGUID{0x1DA5D803, 0xD492, 0x4EDD, [8]byte{0x8C, 0x23, 0xE0, 0xC0, 0xFF, 0xEE, 0x7F, 0x0E}},
@@ -91,9 +96,15 @@ func vtblMethod(obj uintptr, index uintptr) uintptr {
 	return *(*uintptr)(unsafe.Pointer(vtbl + index*unsafe.Sizeof(uintptr(0))))
 }
 
-// ScanAudioDevices enumerates ALL active Windows audio playback & capture devices
-// (Bluetooth, USB, S/PDIF coaxial/optical, HDMI/DP, analog, virtual) via Pure Go WASAPI COM.
+// ScanAudioDevices enumerates real physical Windows audio hardware devices
+// (filtering out ROOT/SWD software virtual devices like Steam Streaming or VB-Cable).
 func ScanAudioDevices() ([]domain.AudioDeviceInfo, error) {
+	return ScanAudioDevicesWithOptions(false)
+}
+
+// ScanAudioDevicesWithOptions enumerates active Windows audio devices; when includeVirtual
+// is false (default), software/virtual audio drivers are excluded.
+func ScanAudioDevicesWithOptions(includeVirtual bool) ([]domain.AudioDeviceInfo, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -118,6 +129,9 @@ func ScanAudioDevices() ([]domain.AudioDeviceInfo, error) {
 	var out []domain.AudioDeviceInfo
 	out = append(out, enumFlow(enum, eRender, "render")...)
 	out = append(out, enumFlow(enum, eCapture, "capture")...)
+	if !includeVirtual {
+		out = FilterHardwareOnly(out)
+	}
 	return out, nil
 }
 
@@ -158,6 +172,7 @@ func enumFlow(enum uintptr, dataFlow uint32, role string) []domain.AudioDeviceIn
 
 		name := devID
 		enumName := ""
+		instID := ""
 		formFactor := -1
 
 		// IMMDevice::OpenPropertyStore = vtbl[4]
@@ -169,6 +184,9 @@ func enumFlow(enum uintptr, dataFlow uint32, role string) []domain.AudioDeviceIn
 			if s, ok := getPropString(store, pkeyEnumeratorName); ok {
 				enumName = s
 			}
+			if s, ok := getPropString(store, pkeyDeviceInstanceID); ok {
+				instID = s
+			}
 			if ff, ok := getPropUInt32(store, pkeyFormFactor); ok {
 				formFactor = int(ff)
 			}
@@ -178,7 +196,7 @@ func enumFlow(enum uintptr, dataFlow uint32, role string) []domain.AudioDeviceIn
 
 		isSPDIF := formFactor == 8
 		isHDMI := formFactor == 9
-		transport := ClassifyTransport(name, enumName, isSPDIF, isHDMI)
+		transport := ClassifyTransport(name, enumName, isSPDIF, isHDMI, instID)
 		category := ClassifyCategory(role, name, formFactor)
 
 		// Windows Bluetooth HFP/A2DP devices may have empty EnumeratorName; refine by ID/name.

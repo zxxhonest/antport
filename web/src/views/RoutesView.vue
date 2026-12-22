@@ -10,6 +10,7 @@ const targetNodeId = ref('')
 const selectedDevice = ref('')
 const selectedShareMode = ref<ShareMode>('MIRROR')
 const selectedProfile = ref<ModifierProfile>('RAW')
+const showGenericFallback = ref(false)
 const opMsg = ref('')
 const opErr = ref('')
 
@@ -43,10 +44,15 @@ const availableDevices = computed(() => {
     if (n.status !== 'ONLINE') continue
     if (targetNodeId.value && n.node_id === targetNodeId.value) continue
     for (const ep of n.endpoints ?? []) {
-      if (ep.transport === 'AUDIO_LOOPBACK') continue
+      if (ep.transport === 'AUDIO_LOOPBACK' || ep.transport === 'AUDIO_VIRTUAL') continue
       if (ep.media_type === 'HID' && ep.direction !== 'SOURCE') continue
+      // Exclude devices managed in the standalone cluster roaming pool.
+      if (store.roamingEndpointIDSet.has(ep.endpoint_id)) continue
+      const epMac = ep.metadata?.mac?.trim().replace(/-/g, ':').toUpperCase()
+      if (epMac && store.roamingMACSet.has(epMac)) continue
       const isBT = ep.transport === 'BT_HID' || ep.transport === 'BLE_GATT'
       const isAudio = ep.media_type === 'AUDIO'
+      if (!isBT && !isAudio && !showGenericFallback.value) continue
       let badge = '本机全部键鼠'
       let priority = 0
       if (isBT) {
@@ -81,11 +87,7 @@ function resolveNodeByEp(epId: string): { node_id: string; name: string; os_type
 }
 
 function resolveDeviceName(epId: string): string {
-  for (const n of store.nodes) {
-    const ep = (n.endpoints ?? []).find((e) => e.endpoint_id === epId)
-    if (ep) return ep.name
-  }
-  return epId
+  return store.resolveDeviceName(epId)
 }
 
 async function attachDevice(): Promise<void> {
@@ -113,6 +115,18 @@ async function attachDevice(): Promise<void> {
 
 async function toggleMode(r: RouteDTO): Promise<void> {
   const nextMode: ShareMode = r.share_mode === 'MIRROR' ? 'EXCLUSIVE' : 'MIRROR'
+  const roamDev = store.roamingRouteIDMap.get(r.route_id)
+  if (roamDev) {
+    const binding = roamDev.consumer_bindings.find((b) => b.route_id === r.route_id)
+    await antportApi.assignRoamingConsumer(roamDev.device_id, {
+      action: 'set_mode',
+      consumer_node_id: binding?.consumer_node_id ?? '',
+      share_mode: nextMode
+    })
+    await store.refreshAll()
+    opMsg.value = `已切换漫游设备模式为${nextMode === 'MIRROR' ? '复制' : '独占'}`
+    return
+  }
   const target = resolveNodeByEp(r.sink_ref)
   await antportApi.deleteRoute(r.route_id)
   await antportApi.createRoute({
@@ -197,6 +211,14 @@ async function removeHotkeySlot(idx: number): Promise<void> {
       </div>
 
       <button class="btn btn-primary btn-block" @click="attachDevice">挂载使用</button>
+      <label style="display: inline-flex; align-items: center; gap: 6px; margin-top: 10px; font-size: 12px; color: var(--text-muted); cursor: pointer">
+        <input v-model="showGenericFallback" type="checkbox" />
+        显示有线键鼠通用兜底选项
+      </label>
+      <div v-if="store.roamingDevices.length > 0" style="margin-top: 8px; font-size: 12px; color: var(--text-muted)">
+        提示：已纳入漫游池的 {{ store.roamingDevices.length }} 台蓝牙设备不在上方节点绑定列表中显示，请前往
+        <RouterLink to="/roaming" style="color: var(--accent)">漫游设备</RouterLink> 切换使用终端。
+      </div>
 
       <div v-if="opErr" class="error-banner" style="margin-top: 12px; margin-bottom: 0">{{ opErr }}</div>
       <div v-if="opMsg" class="notice-ok" style="margin-top: 12px; margin-bottom: 0">{{ opMsg }}</div>

@@ -19,11 +19,36 @@ func TestClassifyTransportAndCategory(t *testing.T) {
 	if got := ClassifyTransport("NVIDIA High Definition Audio", "HDAUDIO", false, true); got != "HDMI" {
 		t.Fatalf("expected HDMI, got %q", got)
 	}
+	if got := ClassifyTransport("扬声器 (Steam Streaming Speakers)", "ROOT", false, false, `{1}.ROOT\STEAMSTREAMINGSPEAKERS\0000`); got != "VIRTUAL" {
+		t.Fatalf("expected VIRTUAL for Steam Streaming Speakers, got %q", got)
+	}
+	if got := ClassifyTransport("CABLE Input (VB-Audio Virtual Cable)", "ROOT", false, false); got != "VIRTUAL" {
+		t.Fatalf("expected VIRTUAL for VB-Cable, got %q", got)
+	}
+	if got := ClassifyTransport("Loopback PCM", "Loopback", false, false, "/devices/platform/snd_aloop.0"); got != "VIRTUAL" {
+		t.Fatalf("expected VIRTUAL for snd_aloop, got %q", got)
+	}
 	if got := ClassifyCategory("render", "WH-1000XM3", 3); got != "headphone" {
 		t.Fatalf("expected headphone, got %q", got)
 	}
 	if got := ClassifyCategory("capture", "Blue Yeti", 4); got != "microphone" {
 		t.Fatalf("expected microphone, got %q", got)
+	}
+}
+
+func TestFilterHardwareOnly(t *testing.T) {
+	devs := []domain.AudioDeviceInfo{
+		{Name: "扬声器 (JBL PS3500)", Transport: "USB"},
+		{Name: "扬声器 (Steam Streaming Speakers)", Transport: "VIRTUAL"},
+		{Name: "Stereo Mix", Transport: "ANALOG"},
+		{Name: "SPDIF Interface (Realtek USB2.0 Audio)", Transport: "SPDIF"},
+	}
+	kept := FilterHardwareOnly(devs)
+	if len(kept) != 2 {
+		t.Fatalf("expected 2 real hardware devices, got %d: %+v", len(kept), kept)
+	}
+	if kept[0].Name != "扬声器 (JBL PS3500)" || kept[1].Name != "SPDIF Interface (Realtek USB2.0 Audio)" {
+		t.Fatalf("unexpected kept devices: %+v", kept)
 	}
 }
 

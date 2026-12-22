@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -131,8 +132,8 @@ func (s *linuxEvdevSource) Events(ctx context.Context, out chan<- protocol.HIDEv
 		if err != nil {
 			continue
 		}
-		// Skip AntPort's own virtual uinput device to prevent feedback loops.
-		if isAntPortVirtualDevice(f.Fd()) {
+		// Skip virtual/software input devices (AntPort Virtual HID, ydotoold, power buttons, etc.).
+		if isVirtualOrNonHIDDevice(f.Fd()) {
 			_ = f.Close()
 			continue
 		}
@@ -258,7 +259,7 @@ func linuxBtnToHID(code uint16) (uint16, bool) {
 	}
 }
 
-func isAntPortVirtualDevice(fd uintptr) bool {
+func isVirtualOrNonHIDDevice(fd uintptr) bool {
 	// EVIOCGNAME(len) = _IOC(_IOC_READ, 'E', 0x06, len)
 	var name [128]byte
 	const base = (2 << 30) | (128 << 16) | (uint32('E') << 8) | 0x06
@@ -266,7 +267,13 @@ func isAntPortVirtualDevice(fd uintptr) bool {
 	if errno != 0 {
 		return false
 	}
-	return string(name[:minZero(name[:])]) == "AntPort Virtual HID"
+	lower := strings.ToLower(string(name[:minZero(name[:])]))
+	for _, skip := range []string{"antport virtual", "ydotool", "virtual", "uinput", "power button", "sleep button", "video bus", "lid switch"} {
+		if strings.Contains(lower, skip) {
+			return true
+		}
+	}
+	return false
 }
 
 func minZero(b []byte) int {

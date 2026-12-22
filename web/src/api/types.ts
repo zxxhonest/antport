@@ -7,6 +7,11 @@ export type RouteStatus = 'PENDING' | 'ACTIVE' | 'SWITCHING' | 'SUSPENDED'
 export type ShareMode = 'EXCLUSIVE' | 'MIRROR'
 export type ModifierProfile = 'RAW' | 'MAC_SWAP_CMD_CTRL'
 
+export type RoamingTrack = 'ble_identity_clone' | 'classic_multi_pair'
+export type RoamingIdentityMode = 'auto' | 'static_random_optimal' | 'anchor_public_clone'
+export type RoamingDeviceState = 'CONNECTED' | 'STANDBY' | 'HANDING_OVER' | 'DISCONNECTED'
+export type RoamingAPRole = 'ACTIVE' | 'STANDBY' | 'READY' | 'BLOCKED' | 'OFFLINE'
+
 export interface BTDeviceDTO {
   mac: string
   name: string
@@ -90,6 +95,112 @@ export interface EnrollmentTokenDTO {
   hub_addr: string
 }
 
+export interface RoamingBLEPolicyDTO {
+  mode: RoamingIdentityMode
+  resolved_mode: RoamingIdentityMode
+  cluster_ble_addr: string
+  addr_type: 'random' | 'public'
+  anchor_node_id?: string
+  rssi_drop_threshold_dbm: number
+  drop_hold_seconds: number
+  bid_window_ms: number
+  block_cooldown_seconds: number
+  roam_cooldown_seconds: number
+}
+
+export interface RoamingClassicPolicyDTO {
+  prefer_multipoint_standby: boolean
+  use_ble_rssi_sniffing: boolean
+  rssi_safe_floor_dbm: number
+  hysteresis_margin_db: number
+  trigger_hold_seconds: number
+  block_cooldown_seconds: number
+  roam_cooldown_seconds: number
+}
+
+export interface RoamingClusterConfigDTO {
+  ble_policy: RoamingBLEPolicyDTO
+  classic_bt_policy: RoamingClassicPolicyDTO
+  room_topology: Record<string, string[]>
+}
+
+export interface RoamingAPStateDTO {
+  node_id: string
+  node_name: string
+  location_tag?: string
+  role: RoamingAPRole
+  online: boolean
+  rssi_dbm?: number
+  filtered_rssi_dbm?: number
+  has_rssi?: boolean
+  key_synced: boolean
+  paired: boolean
+  endpoint_id?: string
+  last_seen_at?: string
+}
+
+export interface RoamingConsumerBindingDTO {
+  route_id: number
+  epoch: number
+  consumer_node_id: string
+  consumer_node_name: string
+  consumer_os: OSType
+  share_mode: ShareMode
+  modifier_profile: ModifierProfile
+  status: 'PENDING' | 'ACTIVE' | 'SWITCHING' | 'SUSPENDED' | 'LOCAL' | 'SIMULATED'
+  peer_rtt_us?: number
+}
+
+export interface RoamingCapabilitiesDTO {
+  multipoint: boolean
+  dual_mode_ble_adv: boolean
+}
+
+export interface BLEBondingStateRefDTO {
+  addr_type: string
+  ltk_encrypted_ref?: string
+  irk_encrypted_ref?: string
+  gatt_cache_version: number
+}
+
+export interface RoamingDeviceDTO {
+  device_id: string
+  device_mac: string
+  name: string
+  category: string
+  media_type: MediaType
+  roaming_track: RoamingTrack
+  state: RoamingDeviceState
+  active_ap_node_id: string
+  standby_ap_node_id?: string
+  supported_aps: RoamingAPStateDTO[]
+  consumer_bindings: RoamingConsumerBindingDTO[]
+  capabilities: RoamingCapabilitiesDTO
+  ble_bonding_state?: BLEBondingStateRefDTO
+  simulated?: boolean
+  last_handover_at?: string
+  updated_at: string
+}
+
+export interface OnboardRoamingRequest {
+  device_mac: string
+  name: string
+  category: string
+  media_type?: MediaType
+  track?: RoamingTrack
+  ap_node_ids?: string[]
+  active_ap_node_id?: string
+  capabilities?: Partial<RoamingCapabilitiesDTO>
+  simulated?: boolean
+}
+
+export interface AssignConsumerRequest {
+  action?: 'assign' | 'remove' | 'release' | 'set_mode'
+  consumer_node_id: string
+  share_mode?: ShareMode
+  modifier_profile?: ModifierProfile
+}
+
 export interface CreateRouteRequest {
   source_ref: string
   sink_ref?: string
@@ -106,6 +217,13 @@ export interface SwitchRouteRequest {
   modifier_profile?: ModifierProfile
 }
 
+export interface RSSIObservationDTO {
+  node_id: string
+  device_mac: string
+  rssi_dbm: number
+  observed?: string
+}
+
 export interface ServerEvent<T = unknown> {
   type:
     | 'node.online'
@@ -114,6 +232,12 @@ export interface ServerEvent<T = unknown> {
     | 'route.updated'
     | 'route.deleted'
     | 'metrics.rtt'
+    | 'roaming.config.updated'
+    | 'roaming.device.updated'
+    | 'roaming.device.deleted'
+    | 'roaming.handover.started'
+    | 'roaming.handover.completed'
+    | 'roaming.rssi.tick'
   timestamp: string
   payload: T
 }

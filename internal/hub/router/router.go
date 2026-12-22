@@ -59,7 +59,9 @@ type Coordinator interface {
 	HandleHotkeySwitch(ctx context.Context, sourceNodeID, sourceEndpointID, slot string) (*domain.Route, error)
 	HandleRouteAck(ctx context.Context, nodeID string, routeID uint32, epoch uint16, ok bool, activeAddr string, peerRTTUS int32, errMsg string)
 	HandleNodeOffline(ctx context.Context, nodeID string) error
-	// HandoverSource re-binds an active route to a new AP node (Phase 3 roaming).
+	// HandoverSource re-binds an active route to a new source AP node (Phase 3 forward roaming).
 	HandoverSource(ctx context.Context, routeID uint32, newSourceEndpointID string) (domain.Route, error)
+	// HandoverSink re-binds an active reverse route (e.g., BT speaker/headphone) to a new sink AP node (Phase 3 reverse roaming).
+	HandoverSink(ctx context.Context, routeID uint32, newSinkEndpointID string) (domain.Route, error)
 	ListRoutes() []domain.Route
 }

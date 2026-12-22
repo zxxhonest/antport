@@ -8,19 +8,26 @@ const store = useTopologyStore()
 
 function nodeName(epId: string): string {
   const nid = epId.split('/')[0]
-  return store.nodes.find((n) => n.node_id === nid)?.name ?? nid
+  return store.resolveNodeName(nid)
 }
 
 function deviceName(epId: string): string {
-  for (const n of store.nodes) {
-    const ep = (n.endpoints ?? []).find((e) => e.endpoint_id === epId)
-    if (ep) return ep.name
-  }
-  return epId
+  return store.resolveDeviceName(epId)
 }
 
 async function toggleMode(r: RouteDTO): Promise<void> {
   const nextMode: ShareMode = r.share_mode === 'MIRROR' ? 'EXCLUSIVE' : 'MIRROR'
+  const roamDev = store.roamingRouteIDMap.get(r.route_id)
+  if (roamDev) {
+    const binding = roamDev.consumer_bindings.find((b) => b.route_id === r.route_id)
+    await antportApi.assignRoamingConsumer(roamDev.device_id, {
+      action: 'set_mode',
+      consumer_node_id: binding?.consumer_node_id ?? '',
+      share_mode: nextMode
+    })
+    await store.refreshAll()
+    return
+  }
   const targetNodeId = r.sink_ref.split('/')[0]
   await antportApi.deleteRoute(r.route_id)
   await antportApi.createRoute({
@@ -48,17 +55,17 @@ async function detach(routeId: number): Promise<void> {
         <div class="kpi-label">在线终端</div>
         <div class="kpi-value">{{ store.onlineNodes.length }} <span style="font-size: 14px; color: var(--text-muted)">/ {{ store.nodes.length }}</span></div>
       </div>
+      <RouterLink to="/roaming" class="card kpi-card" style="display: block">
+        <div class="kpi-label">漫游蓝牙设备</div>
+        <div class="kpi-value" style="color: var(--accent)">{{ store.roamingDevices.length }}</div>
+      </RouterLink>
       <div class="card kpi-card">
         <div class="kpi-label">活跃挂载</div>
         <div class="kpi-value" style="color: var(--ok)">{{ store.activeRoutes.length }}</div>
       </div>
       <div class="card kpi-card">
-        <div class="kpi-label">蓝牙外设</div>
-        <div class="kpi-value">{{ store.nodes.reduce((sum, n) => sum + (n.bluetooth_devices?.length ?? 0), 0) }}</div>
-      </div>
-      <div class="card kpi-card">
-        <div class="kpi-label">音频设备</div>
-        <div class="kpi-value">{{ store.nodes.reduce((sum, n) => sum + (n.audio_devices?.length ?? 0), 0) }}</div>
+        <div class="kpi-label">节点绑定外设</div>
+        <div class="kpi-value">{{ store.nodes.reduce((sum, n) => sum + (n.bluetooth_devices?.length ?? 0) + (n.audio_devices ?? []).filter((a) => a.transport !== 'VIRTUAL').length, 0) }}</div>
       </div>
     </div>
 

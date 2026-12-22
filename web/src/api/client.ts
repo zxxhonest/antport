@@ -1,9 +1,14 @@
 import type {
   AgentNodeDTO,
+  AssignConsumerRequest,
   CreateRouteRequest,
   EnrollmentTokenDTO,
   HotkeySlotDTO,
+  OnboardRoamingRequest,
+  RoamingClusterConfigDTO,
+  RoamingDeviceDTO,
   RouteDTO,
+  RSSIObservationDTO,
   SwitchRouteRequest
 } from './types'
 
@@ -46,5 +51,36 @@ export const antportApi = {
     request<EnrollmentTokenDTO>('/tokens', {
       method: 'POST',
       body: JSON.stringify({ ttl_seconds: ttlSeconds })
+    }),
+
+  // Phase 3 Bluetooth roaming APIs
+  getRoamingConfig: () => request<RoamingClusterConfigDTO>('/roaming/config'),
+  saveRoamingConfig: (cfg: RoamingClusterConfigDTO) =>
+    request<RoamingClusterConfigDTO>('/roaming/config', {
+      method: 'PUT',
+      body: JSON.stringify(cfg)
+    }),
+  listRoamingDevices: () => request<RoamingDeviceDTO[]>('/roaming/devices'),
+  onboardRoamingDevice: (req: OnboardRoamingRequest) =>
+    request<RoamingDeviceDTO>('/roaming/devices/onboard', {
+      method: 'POST',
+      body: JSON.stringify(req)
+    }),
+  assignRoamingConsumer: (deviceId: string, req: AssignConsumerRequest) =>
+    request<RoamingDeviceDTO>(`/roaming/devices/${encodeURIComponent(deviceId)}/assign`, {
+      method: 'POST',
+      body: JSON.stringify(req)
+    }),
+  handoverRoamingDevice: (deviceId: string, targetApNodeId: string, reason = 'manual') =>
+    request<RoamingDeviceDTO>(`/roaming/devices/${encodeURIComponent(deviceId)}/handover`, {
+      method: 'POST',
+      body: JSON.stringify({ target_ap_node_id: targetApNodeId, reason })
+    }),
+  deleteRoamingDevice: (deviceId: string) =>
+    request<void>(`/roaming/devices/${encodeURIComponent(deviceId)}`, { method: 'DELETE' }),
+  ingestRoamingRSSI: (observations: RSSIObservationDTO[]) =>
+    request<{ ingested: number }>('/roaming/rssi', {
+      method: 'POST',
+      body: JSON.stringify(observations)
     })
 }

@@ -2,12 +2,26 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { antportApi } from '@/api/client'
 import { AntPortEventClient } from '@/api/ws'
-import type { AgentNodeDTO, HotkeySlotDTO, RouteDTO, ServerEvent } from '@/api/types'
+import type {
+  AgentNodeDTO,
+  HotkeySlotDTO,
+  RoamingClusterConfigDTO,
+  RoamingDeviceDTO,
+  RouteDTO,
+  ServerEvent
+} from '@/api/types'
+
+function normalizeMAC(mac: string): string {
+  return mac.trim().replace(/-/g, ':').toUpperCase()
+}
 
 export const useTopologyStore = defineStore('topology', () => {
   const nodes = ref<AgentNodeDTO[]>([])
   const routes = ref<RouteDTO[]>([])
   const hotkeys = ref<HotkeySlotDTO[]>([])
+  const roamingDevices = ref<RoamingDeviceDTO[]>([])
+  const roamingConfig = ref<RoamingClusterConfigDTO | null>(null)
+  const roamingHandoverNotice = ref<Record<string, string>>({})
   const loading = ref(false)
   const error = ref<string | null>(null)
   const wsConnected = ref(false)
@@ -33,18 +47,74 @@ export const useTopologyStore = defineStore('topology', () => {
     )
   )
 
+  const roamingMACSet = computed(() => {
+    const s = new Set<string>()
+    for (const d of roamingDevices.value) {
+      if (d.device_mac) s.add(normalizeMAC(d.device_mac))
+    }
+    return s
+  })
+
+  const roamingEndpointIDSet = computed(() => {
+    const s = new Set<string>()
+    for (const d of roamingDevices.value) {
+      for (const ap of d.supported_aps ?? []) {
+        if (ap.endpoint_id) s.add(ap.endpoint_id)
+      }
+    }
+    return s
+  })
+
+  const roamingRouteIDMap = computed(() => {
+    const m = new Map<number, RoamingDeviceDTO>()
+    for (const d of roamingDevices.value) {
+      for (const b of d.consumer_bindings ?? []) {
+        if (b.route_id > 0) m.set(b.route_id, d)
+      }
+    }
+    return m
+  })
+
+  function resolveNodeName(nodeId: string): string {
+    return nodes.value.find((n) => n.node_id === nodeId)?.name ?? nodeId
+  }
+
+  function resolveDeviceName(epId: string): string {
+    for (const d of roamingDevices.value) {
+      if ((d.supported_aps ?? []).some((ap) => ap.endpoint_id === epId)) {
+        return d.name
+      }
+    }
+    for (const n of nodes.value) {
+      const ep = (n.endpoints ?? []).find((e) => e.endpoint_id === epId)
+      if (ep) return ep.name
+    }
+    return epId
+  }
+
+  function upsertRoamingDeviceLocal(dev: RoamingDeviceDTO): void {
+    const idx = roamingDevices.value.findIndex((d) => d.device_id === dev.device_id)
+    if (idx >= 0) roamingDevices.value[idx] = dev
+    else roamingDevices.value.push(dev)
+    roamingDevices.value.sort((a, b) => a.name.localeCompare(b.name))
+  }
+
   async function refreshAll(): Promise<void> {
     loading.value = true
     error.value = null
     try {
-      const [n, r, h] = await Promise.all([
+      const [n, r, h, rd, rc] = await Promise.all([
         antportApi.listNodes(),
         antportApi.listRoutes(),
-        antportApi.listHotkeys()
+        antportApi.listHotkeys(),
+        antportApi.listRoamingDevices().catch(() => [] as RoamingDeviceDTO[]),
+        antportApi.getRoamingConfig().catch(() => null)
       ])
       nodes.value = n ?? []
       routes.value = r ?? []
       hotkeys.value = h ?? []
+      roamingDevices.value = rd ?? []
+      roamingConfig.value = rc
     } catch (e) {
       error.value = e instanceof Error ? e.message : String(e)
     } finally {
@@ -101,6 +171,77 @@ export const useTopologyStore = defineStore('topology', () => {
         }
         break
       }
+      case 'roaming.config.updated': {
+        roamingConfig.value = evt.payload as RoamingClusterConfigDTO
+        break
+      }
+      case 'roaming.device.updated': {
+        const dev = evt.payload as RoamingDeviceDTO
+        if (dev && dev.device_id) {
+          upsertRoamingDeviceLocal(dev)
+        }
+        break
+      }
+      case 'roaming.device.deleted': {
+        const p = evt.payload as { device_id?: string }
+        if (p?.device_id) {
+          roamingDevices.value = roamingDevices.value.filter((d) => d.device_id !== p.device_id)
+          delete roamingHandoverNotice.value[p.device_id]
+        }
+        break
+      }
+      case 'roaming.handover.started': {
+        const p = evt.payload as {
+          device_id: string
+          from_ap_node_id: string
+          to_ap_node_id: string
+        }
+        if (p?.device_id) {
+          const from = resolveNodeName(p.from_ap_node_id)
+          const to = resolveNodeName(p.to_ap_node_id)
+          roamingHandoverNotice.value[p.device_id] = `正在从 ${from} 切换至 ${to}...`
+        }
+        break
+      }
+      case 'roaming.handover.completed': {
+        const p = evt.payload as {
+          device_id: string
+          from_ap_node_id: string
+          to_ap_node_id: string
+        }
+        if (p?.device_id) {
+          const to = resolveNodeName(p.to_ap_node_id)
+          roamingHandoverNotice.value[p.device_id] = `已切换至 ${to}`
+          const id = p.device_id
+          setTimeout(() => {
+            if (roamingHandoverNotice.value[id] === `已切换至 ${to}`) {
+              delete roamingHandoverNotice.value[id]
+            }
+          }, 2600)
+        }
+        break
+      }
+      case 'roaming.rssi.tick': {
+        const ticks = evt.payload as Array<{
+          device_id: string
+          node_id: string
+          rssi_dbm: number
+          filtered_rssi_dbm: number
+          last_seen_at?: string
+        }>
+        if (!Array.isArray(ticks)) break
+        for (const t of ticks) {
+          const dev = roamingDevices.value.find((d) => d.device_id === t.device_id)
+          if (!dev) continue
+          const ap = dev.supported_aps.find((a) => a.node_id === t.node_id)
+          if (!ap) continue
+          ap.rssi_dbm = t.rssi_dbm
+          ap.filtered_rssi_dbm = t.filtered_rssi_dbm
+          ap.has_rssi = true
+          if (t.last_seen_at) ap.last_seen_at = t.last_seen_at
+        }
+        break
+      }
     }
   }
 
@@ -131,6 +272,9 @@ export const useTopologyStore = defineStore('topology', () => {
     nodes,
     routes,
     hotkeys,
+    roamingDevices,
+    roamingConfig,
+    roamingHandoverNotice,
     loading,
     error,
     wsConnected,
@@ -138,6 +282,12 @@ export const useTopologyStore = defineStore('topology', () => {
     activeRoutes,
     sourceEndpoints,
     sinkEndpoints,
+    roamingMACSet,
+    roamingEndpointIDSet,
+    roamingRouteIDMap,
+    resolveNodeName,
+    resolveDeviceName,
+    upsertRoamingDeviceLocal,
     refreshAll,
     startRealtime,
     stopRealtime

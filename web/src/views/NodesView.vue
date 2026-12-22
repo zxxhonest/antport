@@ -94,6 +94,27 @@ async function removeNode(nodeId: string): Promise<void> {
   await antportApi.deleteNode(nodeId)
   await store.refreshAll()
 }
+
+async function promoteToRoaming(dev: BTDeviceDTO, ownerNodeId: string): Promise<void> {
+  statusMsg.value = ''
+  errMsg.value = ''
+  const isAudio = dev.category === 'audio'
+  try {
+    await antportApi.onboardRoamingDevice({
+      device_mac: dev.mac,
+      name: dev.name,
+      category: isAudio ? 'headphone' : dev.category === 'hid' ? 'keyboard' : dev.category,
+      track: isAudio ? 'classic_multi_pair' : 'ble_identity_clone',
+      active_ap_node_id: ownerNodeId,
+      ap_node_ids: store.nodes.map((n) => n.node_id),
+      simulated: false
+    })
+    await store.refreshAll()
+    statusMsg.value = `已将「${dev.name}」升级为独立漫游设备，请前往「漫游设备」视图管理。`
+  } catch (e) {
+    errMsg.value = e instanceof Error ? e.message : String(e)
+  }
+}
 </script>
 
 <template>
@@ -108,7 +129,10 @@ async function removeNode(nodeId: string): Promise<void> {
     </div>
 
     <div v-if="errMsg" class="error-banner">{{ errMsg }}</div>
-    <div v-if="statusMsg" class="notice-ok">{{ statusMsg }}</div>
+    <div v-if="statusMsg" class="notice-ok" style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap">
+      <span>{{ statusMsg }}</span>
+      <RouterLink to="/roaming" style="color: #bbf7d0; font-weight: 600; text-decoration: underline">前往漫游设备 →</RouterLink>
+    </div>
 
     <div v-if="store.nodes.length === 0" class="card empty-state">暂无已注册终端。</div>
 
@@ -147,7 +171,16 @@ async function removeNode(nodeId: string): Promise<void> {
                 <strong style="font-size: 14px">{{ dev.name }}</strong>
                 <div class="mono" style="color: var(--text-muted); font-size: 11px">{{ dev.mac }}</div>
               </div>
-              <span class="badge badge-ok">{{ btCategoryLabels[dev.category] ?? dev.category }}</span>
+              <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: flex-end">
+                <span class="badge badge-ok">{{ btCategoryLabels[dev.category] ?? dev.category }}</span>
+                <button
+                  class="btn btn-sm"
+                  style="border-color: rgba(79, 140, 255, 0.5); color: #93c5fd"
+                  @click="promoteToRoaming(dev, n.node_id)"
+                >
+                  升级为漫游
+                </button>
+              </div>
             </div>
 
             <div v-if="dev.endpoint_id && activeUsersOf(dev.endpoint_id).length > 0" style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px">
@@ -198,13 +231,13 @@ async function removeNode(nodeId: string): Promise<void> {
         <!-- Audio Devices -->
         <div v-if="filterTab !== 'bt'" style="border-top: 1px solid var(--border); padding-top: 12px">
           <div class="field-label" style="margin-bottom: 8px">
-            音频设备 ({{ (n.audio_devices ?? []).length }})
+            音频设备 ({{ (n.audio_devices ?? []).filter((a) => a.transport !== 'VIRTUAL').length }})
           </div>
-          <div v-if="(n.audio_devices ?? []).length === 0" style="font-size: 12px; color: var(--text-muted); padding: 4px 0">
-            未检测到音频设备
+          <div v-if="(n.audio_devices ?? []).filter((a) => a.transport !== 'VIRTUAL').length === 0" style="font-size: 12px; color: var(--text-muted); padding: 4px 0">
+            未检测到硬件音频设备
           </div>
 
-          <div v-for="aud in n.audio_devices ?? []" :key="aud.device_id + '-' + aud.role" class="sub-card">
+          <div v-for="aud in (n.audio_devices ?? []).filter((a) => a.transport !== 'VIRTUAL')" :key="aud.device_id + '-' + aud.role" class="sub-card">
             <div style="margin-bottom: 8px">
               <strong style="font-size: 14px; word-break: break-word">{{ aud.name }}</strong>
               <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px">

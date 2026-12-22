@@ -15,10 +15,13 @@ import (
 var ErrNotFound = errors.New("store: entity not found")
 
 type fileSnapshot struct {
-	Nodes             map[string]domain.AgentNode `json:"nodes"`
-	Routes            map[uint32]domain.Route     `json:"routes"`
-	HotkeySlots       []domain.HotkeySlot         `json:"hotkey_slots"`
-	BluetoothLinkKeys map[string][]byte           `json:"bluetooth_link_keys"`
+	Nodes                map[string]domain.AgentNode     `json:"nodes"`
+	Routes               map[uint32]domain.Route         `json:"routes"`
+	HotkeySlots          []domain.HotkeySlot             `json:"hotkey_slots"`
+	BluetoothLinkKeys    map[string][]byte               `json:"bluetooth_link_keys,omitempty"`
+	RoamingConfig        *domain.RoamingClusterConfig    `json:"roaming_config,omitempty"`
+	RoamingDevices       map[string]domain.RoamingDevice `json:"roaming_devices,omitempty"`
+	RoamingBondingStates map[string][]byte               `json:"roaming_bonding_states,omitempty"`
 }
 
 type fileRepository struct {
@@ -35,10 +38,12 @@ func NewFileRepository(dataDir string) (Repository, error) {
 	r := &fileRepository{
 		path: filepath.Join(dataDir, "hub_state.json"),
 		data: fileSnapshot{
-			Nodes:             make(map[string]domain.AgentNode),
-			Routes:            make(map[uint32]domain.Route),
-			HotkeySlots:       make([]domain.HotkeySlot, 0),
-			BluetoothLinkKeys: make(map[string][]byte),
+			Nodes:                make(map[string]domain.AgentNode),
+			Routes:               make(map[uint32]domain.Route),
+			HotkeySlots:          make([]domain.HotkeySlot, 0),
+			BluetoothLinkKeys:    make(map[string][]byte),
+			RoamingDevices:       make(map[string]domain.RoamingDevice),
+			RoamingBondingStates: make(map[string][]byte),
 		},
 	}
 	if raw, err := os.ReadFile(r.path); err == nil && len(raw) > 0 {
@@ -53,6 +58,12 @@ func NewFileRepository(dataDir string) (Repository, error) {
 		}
 		if r.data.BluetoothLinkKeys == nil {
 			r.data.BluetoothLinkKeys = make(map[string][]byte)
+		}
+		if r.data.RoamingDevices == nil {
+			r.data.RoamingDevices = make(map[string]domain.RoamingDevice)
+		}
+		if r.data.RoamingBondingStates == nil {
+			r.data.RoamingBondingStates = make(map[string][]byte)
 		}
 	}
 	return r, nil
@@ -155,27 +166,94 @@ func (r *fileRepository) ReplaceHotkeySlots(ctx context.Context, slots []domain.
 	return r.persistLocked()
 }
 
-func (r *fileRepository) SaveBluetoothLinkKey(ctx context.Context, deviceMAC string, key []byte) error {
-	_ = ctx
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	cp := make([]byte, len(key))
-	copy(cp, key)
-	r.data.BluetoothLinkKeys[deviceMAC] = cp
-	return r.persistLocked()
-}
-
-func (r *fileRepository) ListBluetoothLinkKeys(ctx context.Context) (map[string][]byte, error) {
+func (r *fileRepository) GetRoamingConfig(ctx context.Context) (domain.RoamingClusterConfig, error) {
 	_ = ctx
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make(map[string][]byte, len(r.data.BluetoothLinkKeys))
-	for k, v := range r.data.BluetoothLinkKeys {
-		cp := make([]byte, len(v))
-		copy(cp, v)
-		out[k] = cp
+	if r.data.RoamingConfig == nil {
+		return domain.RoamingClusterConfig{}, ErrNotFound
 	}
+	return cloneRoamingConfig(*r.data.RoamingConfig), nil
+}
+
+func (r *fileRepository) SaveRoamingConfig(ctx context.Context, cfg domain.RoamingClusterConfig) error {
+	_ = ctx
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := cloneRoamingConfig(cfg)
+	r.data.RoamingConfig = &cp
+	return r.persistLocked()
+}
+
+func (r *fileRepository) UpsertRoamingDevice(ctx context.Context, dev domain.RoamingDevice) error {
+	_ = ctx
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.data.RoamingDevices[dev.DeviceID] = dev.Clone()
+	return r.persistLocked()
+}
+
+func (r *fileRepository) ListRoamingDevices(ctx context.Context) ([]domain.RoamingDevice, error) {
+	_ = ctx
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]domain.RoamingDevice, 0, len(r.data.RoamingDevices))
+	for _, dev := range r.data.RoamingDevices {
+		out = append(out, dev.Clone())
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name == out[j].Name {
+			return out[i].DeviceID < out[j].DeviceID
+		}
+		return out[i].Name < out[j].Name
+	})
 	return out, nil
+}
+
+func (r *fileRepository) DeleteRoamingDevice(ctx context.Context, deviceID string) error {
+	_ = ctx
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.data.RoamingDevices, deviceID)
+	delete(r.data.RoamingBondingStates, deviceID)
+	return r.persistLocked()
+}
+
+func (r *fileRepository) SaveRoamingBondingState(ctx context.Context, deviceID string, encBlob []byte) error {
+	_ = ctx
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cp := make([]byte, len(encBlob))
+	copy(cp, encBlob)
+	r.data.RoamingBondingStates[deviceID] = cp
+	return r.persistLocked()
+}
+
+func (r *fileRepository) GetRoamingBondingState(ctx context.Context, deviceID string) ([]byte, error) {
+	_ = ctx
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	blob, ok := r.data.RoamingBondingStates[deviceID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	cp := make([]byte, len(blob))
+	copy(cp, blob)
+	return cp, nil
+}
+
+func cloneRoamingConfig(cfg domain.RoamingClusterConfig) domain.RoamingClusterConfig {
+	cp := cfg
+	if cfg.RoomTopology != nil {
+		topo := make(map[string][]string, len(cfg.RoomTopology))
+		for k, v := range cfg.RoomTopology {
+			topo[k] = append([]string(nil), v...)
+		}
+		cp.RoomTopology = topo
+	} else {
+		cp.RoomTopology = make(map[string][]string)
+	}
+	return cp
 }
 
 func (r *fileRepository) Close() error {

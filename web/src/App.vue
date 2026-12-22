@@ -27,6 +27,10 @@ onUnmounted(() => {
 
       <nav class="nav-links" aria-label="主导航">
         <RouterLink to="/">概览</RouterLink>
+        <RouterLink to="/roaming">
+          漫游设备
+          <span v-if="store.roamingDevices.length > 0" class="nav-count">{{ store.roamingDevices.length }}</span>
+        </RouterLink>
         <RouterLink to="/nodes">终端与外设</RouterLink>
         <RouterLink to="/routes">设备挂载</RouterLink>
         <RouterLink to="/settings">系统设置</RouterLink>
@@ -62,6 +66,16 @@ onUnmounted(() => {
           <rect x="14" y="14" width="7" height="7" rx="1.5" />
         </svg>
         <span>总览</span>
+      </RouterLink>
+      <RouterLink to="/roaming">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9" />
+          <path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5" />
+          <circle cx="12" cy="12" r="2" />
+          <path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5" />
+          <path d="M19.1 4.9C23 8.8 23 15.1 19.1 19" />
+        </svg>
+        <span>漫游</span>
       </RouterLink>
       <RouterLink to="/nodes">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">

@@ -11,9 +11,15 @@ import (
 	"antport/internal/hub/domain"
 )
 
-// ScanAudioDevices discovers active Linux audio playback & capture devices by parsing
-// /proc/asound/cards and /proc/asound/pcm (Pure Go, zero external CLI processes).
+// ScanAudioDevices discovers real physical Linux audio hardware devices by parsing
+// /proc/asound/cards and /proc/asound/pcm (filtering out virtual/loopback/dummy cards).
 func ScanAudioDevices() ([]domain.AudioDeviceInfo, error) {
+	return ScanAudioDevicesWithOptions(false)
+}
+
+// ScanAudioDevicesWithOptions discovers Linux audio devices; when includeVirtual is false,
+// software/virtual cards (snd-aloop, snd-dummy, virmidi, etc.) are excluded.
+func ScanAudioDevicesWithOptions(includeVirtual bool) ([]domain.AudioDeviceInfo, error) {
 	cardsRaw, err := os.ReadFile("/proc/asound/cards")
 	if err != nil {
 		return nil, err
@@ -22,7 +28,11 @@ func ScanAudioDevices() ([]domain.AudioDeviceInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ParseProcAsound(string(cardsRaw), string(pcmRaw)), nil
+	out := ParseProcAsound(string(cardsRaw), string(pcmRaw))
+	if !includeVirtual {
+		out = FilterHardwareOnly(out)
+	}
+	return out, nil
 }
 
 // ParseProcAsound parses /proc/asound/cards and /proc/asound/pcm contents into AudioDeviceInfo entries.
@@ -85,7 +95,8 @@ func ParseProcAsound(cardsRaw, pcmRaw string) []domain.AudioDeviceInfo {
 		}
 		hwPath := fmt.Sprintf("hw:%d,%d", cardID, devID)
 		rest := strings.ToLower(strings.Join(parts[2:], " "))
-		transport := ClassifyTransport(displayName+" "+pcmName, driver, false, false)
+		sysLink, _ := os.Readlink(fmt.Sprintf("/sys/class/sound/card%d/device", cardID))
+		transport := ClassifyTransport(displayName+" "+pcmName, driver, false, false, sysLink)
 
 		if strings.Contains(rest, "playback") {
 			out = append(out, domain.AudioDeviceInfo{

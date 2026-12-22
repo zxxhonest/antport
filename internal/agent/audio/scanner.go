@@ -9,8 +9,96 @@ import (
 	"antport/internal/hub/domain"
 )
 
+var virtualNameKeywords = []string{
+	"steam streaming",
+	"vb-cable",
+	"cable input",
+	"cable output",
+	"cable in ",
+	"cable out ",
+	"voicemeeter",
+	"virtual",
+	"虚拟",
+	"stereo mix",
+	"立体声混音",
+	"what u hear",
+	"wave link",
+	"oculus",
+	"parsec",
+	"moonlight",
+	"sunshine",
+	"scream",
+	"spacedesk",
+	"nomachine",
+	"remote audio",
+	"远程音频",
+	"blackhole",
+	"soundflower",
+	"steelseries sonar",
+	"nvidia broadcast",
+	"krisp",
+	"voicemod",
+	"droidcam",
+	"iriun",
+	"camo microphone",
+	"antport",
+	"ydotool",
+	"snd-aloop",
+	"snd_aloop",
+	"snd-dummy",
+	"snd_dummy",
+	"virmidi",
+	"loopback",
+	"aloop",
+	"null sink",
+	"dummy output",
+}
+
+// IsVirtualDevice returns true if an audio endpoint is backed by a software/virtual
+// driver rather than a real physical hardware bus (USB, HDAudio, PCI, Bluetooth, etc.).
+func IsVirtualDevice(name, enumOrDriver, instanceID string) bool {
+	uEnum := strings.ToUpper(strings.TrimSpace(enumOrDriver))
+	uInst := strings.ToUpper(strings.TrimSpace(instanceID))
+
+	// Authoritative Windows/Linux bus checks.
+	switch uEnum {
+	case "ROOT", "UMB", "RDP", "TSBUS":
+		return true
+	case "SWD":
+		// Pure software audio devices live under SWD without a physical USB/BTH parent.
+		if !strings.Contains(uInst, "BTH") && !strings.Contains(uInst, "USB") && !strings.Contains(uInst, "HDAUDIO") {
+			return true
+		}
+	}
+	if strings.HasPrefix(uInst, "{1}.ROOT\\") || strings.HasPrefix(uInst, "ROOT\\") ||
+		strings.HasPrefix(uInst, "{1}.UMB\\") || strings.HasPrefix(uInst, "UMB\\") ||
+		strings.Contains(uInst, "/DEVICES/VIRTUAL/") || strings.Contains(uInst, "SND_ALOOP") ||
+		strings.Contains(uInst, "SND_DUMMY") || strings.Contains(uInst, "SND_VIRMIDI") ||
+		strings.Contains(uInst, "STEAMSTREAMING") {
+		return true
+	}
+
+	// Name & driver fallback heuristics.
+	combined := strings.ToLower(name + " " + enumOrDriver)
+	for _, kw := range virtualNameKeywords {
+		if strings.Contains(combined, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 // ClassifyTransport determines the physical transport of an audio device from OS metadata.
-func ClassifyTransport(name, enumOrDriver string, isSPDIF, isHDMI bool) string {
+func ClassifyTransport(name, enumOrDriver string, isSPDIF, isHDMI bool, instanceID ...string) string {
+	inst := ""
+	if len(instanceID) > 0 {
+		inst = instanceID[0]
+	}
+	// Check virtual status first so virtual drivers never masquerade as physical buses.
+	if IsVirtualDevice(name, enumOrDriver, inst) {
+		return "VIRTUAL"
+	}
+
 	lName := strings.ToLower(name)
 	lEnum := strings.ToLower(enumOrDriver)
 
@@ -33,13 +121,21 @@ func ClassifyTransport(name, enumOrDriver string, isSPDIF, isHDMI bool) string {
 	case isHDMI || strings.Contains(lName, "hdmi") || strings.Contains(lName, "displayport") ||
 		strings.Contains(lName, "nvidia high definition") || strings.Contains(lName, "amd high definition"):
 		return "HDMI"
-	case strings.Contains(lName, "vb-cable") || strings.Contains(lName, "voicemeeter") ||
-		strings.Contains(lName, "virtual") || strings.Contains(lName, "loopback") ||
-		strings.Contains(lName, "aloop") || strings.Contains(lName, "antport"):
-		return "VIRTUAL"
 	default:
 		return "ANALOG"
 	}
+}
+
+// FilterHardwareOnly strips software/virtual audio devices, keeping real hardware only.
+func FilterHardwareOnly(devices []domain.AudioDeviceInfo) []domain.AudioDeviceInfo {
+	out := make([]domain.AudioDeviceInfo, 0, len(devices))
+	for _, d := range devices {
+		if d.Transport == "VIRTUAL" || IsVirtualDevice(d.Name, "", d.SystemPath) {
+			continue
+		}
+		out = append(out, d)
+	}
+	return out
 }
 
 // ClassifyCategory maps role & hints to "speaker" | "headphone" | "headset" | "microphone".

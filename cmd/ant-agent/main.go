@@ -42,7 +42,7 @@ func main() {
 			os.Exit(1)
 		}
 	case "devices":
-		runDevices()
+		runDevices(args)
 	case "version":
 		info := version.Get()
 		fmt.Printf("ant-agent %s (commit=%s, built=%s, %s/%s)\n",
@@ -92,6 +92,7 @@ func runAgent(args []string) error {
 	dataDir := fs.String("data-dir", "", "directory containing enrolled node certificates")
 	name := fs.String("name", "", "display name override")
 	p2pListen := fs.String("p2p-listen", "", "local A2A QUIC/TLS listen address")
+	includeVirtual := fs.Bool("include-virtual", false, "include virtual/software audio devices")
 	mockHID := fs.Bool("mock-hid", false, "use safe in-memory mock HID source/sink for testing")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -112,6 +113,9 @@ func runAgent(args []string) error {
 	}
 	if *p2pListen != "" {
 		cfg.P2PListenAddr = *p2pListen
+	}
+	if *includeVirtual {
+		cfg.IncludeVirtual = true
 	}
 	if *mockHID {
 		cfg.MockHID = true
@@ -182,7 +186,11 @@ func runAgent(args []string) error {
 	return rt.Stop(context.Background())
 }
 
-func runDevices() {
+func runDevices(args []string) {
+	fs := flag.NewFlagSet("devices", flag.ContinueOnError)
+	includeVirtual := fs.Bool("include-virtual", false, "include virtual/software audio devices")
+	_ = fs.Parse(args)
+
 	if src, err := hid.NewPlatformSource(); err == nil {
 		d := src.Descriptor()
 		fmt.Printf("[WORKER SOURCE] %s (%s) transport=%s\n", d.Name, d.LocalID, d.Transport)
@@ -208,7 +216,7 @@ func runDevices() {
 				d.Name, d.MAC, d.Category, d.Connected, d.HIDPath)
 		}
 	}
-	audDevs, err := audio.ScanAudioDevices()
+	audDevs, err := audio.ScanAudioDevicesWithOptions(*includeVirtual)
 	if err != nil {
 		fmt.Printf("[AUDIO]         scan error: %v\n", err)
 		return
