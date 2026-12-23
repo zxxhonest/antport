@@ -1,9 +1,11 @@
 import type {
   AgentNodeDTO,
   AssignConsumerRequest,
+  ClusterIdentityResultDTO,
   CreateRouteRequest,
   EnrollmentTokenDTO,
   HotkeySlotDTO,
+  IdentityCommandRequest,
   OnboardRoamingRequest,
   RoamingClusterConfigDTO,
   RoamingDeviceDTO,
@@ -82,5 +84,21 @@ export const antportApi = {
     request<{ ingested: number }>('/roaming/rssi', {
       method: 'POST',
       body: JSON.stringify(observations)
+    }),
+
+  // M3.2 Bluetooth adapter identity commands & AP cluster setup
+  setNodeBTIdentity: (nodeId: string, req: IdentityCommandRequest) =>
+    request<{ node_id: string; request_id: string; addr: string; addr_type: string; status: string }>(
+      `/nodes/${encodeURIComponent(nodeId)}/bt-identity`,
+      { method: 'POST', body: JSON.stringify(req) }
+    ),
+  applyClusterIdentity: (req: { node_ids?: string[]; addr?: string; addr_type?: 'random' | 'public' }) =>
+    request<ClusterIdentityResultDTO>('/roaming/cluster/apply-identity', {
+      method: 'POST',
+      body: JSON.stringify(req)
+    }),
+  generateStaticAddr: () =>
+    request<{ addr: string; addr_type: 'random' }>('/roaming/cluster/generate-static-addr', {
+      method: 'POST'
     })
 }

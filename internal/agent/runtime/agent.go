@@ -72,10 +72,13 @@ func Enroll(ctx context.Context, hubAddr, token, nodeID, nodeName string, identi
 }
 
 type mTLSControlClient struct {
-	identity   security.AgentIdentityProvider
-	logger     *slog.Logger
-	directives chan RouteDirective
-	hotkeys    chan controlwire.HotkeyConfigPayload
+	identity      security.AgentIdentityProvider
+	logger        *slog.Logger
+	directives    chan RouteDirective
+	hotkeys       chan controlwire.HotkeyConfigPayload
+	identityCmds  chan controlwire.ClusterIdentitySetPayload
+	bondingCmds   chan controlwire.BondingStatePayload
+	apActionCmds  chan controlwire.RoamingAPActionPayload
 
 	mu      sync.Mutex
 	conn    *tls.Conn
@@ -89,10 +92,13 @@ func NewControlClient(identity security.AgentIdentityProvider, logger *slog.Logg
 		logger = slog.Default()
 	}
 	return &mTLSControlClient{
-		identity:   identity,
-		logger:     logger,
-		directives: make(chan RouteDirective, 32),
-		hotkeys:    make(chan controlwire.HotkeyConfigPayload, 8),
+		identity:     identity,
+		logger:       logger,
+		directives:   make(chan RouteDirective, 32),
+		hotkeys:      make(chan controlwire.HotkeyConfigPayload, 8),
+		identityCmds: make(chan controlwire.ClusterIdentitySetPayload, 8),
+		bondingCmds:  make(chan controlwire.BondingStatePayload, 16),
+		apActionCmds: make(chan controlwire.RoamingAPActionPayload, 32),
 	}
 }
 
@@ -154,6 +160,7 @@ func (c *mTLSControlClient) Register(ctx context.Context, node domain.AgentNode)
 			Endpoints:        node.Endpoints,
 			BluetoothDevices: node.BluetoothDevices,
 			AudioDevices:     node.AudioDevices,
+			BTAdapter:        node.BTAdapter,
 		},
 	})
 }
@@ -244,9 +251,46 @@ func (c *mTLSControlClient) SendRouteAck(ctx context.Context, routeID uint32, ep
 	})
 }
 
+func (c *mTLSControlClient) SendAPCapability(adapter domain.BTAdapterCapability) error {
+	return c.writeMsg(controlwire.AgentMessage{
+		Type:         controlwire.MsgAPCapability,
+		APCapability: &controlwire.APCapabilityPayload{Adapter: adapter},
+	})
+}
+
+func (c *mTLSControlClient) SendIdentityResult(res controlwire.APIdentityResultPayload) error {
+	return c.writeMsg(controlwire.AgentMessage{
+		Type:           controlwire.MsgAPIdentityResult,
+		IdentityResult: &res,
+	})
+}
+
+func (c *mTLSControlClient) SendBidReport(rep controlwire.RoamingBidReportPayload) error {
+	return c.writeMsg(controlwire.AgentMessage{
+		Type:      controlwire.MsgRoamingBidReport,
+		BidReport: &rep,
+	})
+}
+
+func (c *mTLSControlClient) SendRSSIBatch(items []controlwire.RoamingRSSIItem) error {
+	return c.writeMsg(controlwire.AgentMessage{
+		Type:      controlwire.MsgRoamingRSSIBatch,
+		RSSIBatch: &controlwire.RoamingRSSIBatchPayload{Items: items},
+	})
+}
+
 func (c *mTLSControlClient) Directives() <-chan RouteDirective { return c.directives }
 func (c *mTLSControlClient) HotkeyConfigs() <-chan controlwire.HotkeyConfigPayload {
 	return c.hotkeys
+}
+func (c *mTLSControlClient) IdentityCommands() <-chan controlwire.ClusterIdentitySetPayload {
+	return c.identityCmds
+}
+func (c *mTLSControlClient) BondingCommands() <-chan controlwire.BondingStatePayload {
+	return c.bondingCmds
+}
+func (c *mTLSControlClient) APActionCommands() <-chan controlwire.RoamingAPActionPayload {
+	return c.apActionCmds
 }
 
 func (c *mTLSControlClient) readLoop(ctx context.Context, conn *tls.Conn) {
@@ -298,6 +342,27 @@ func (c *mTLSControlClient) readLoop(ctx context.Context, conn *tls.Conn) {
 			if cmd.HotkeyConfig != nil {
 				select {
 				case c.hotkeys <- *cmd.HotkeyConfig:
+				default:
+				}
+			}
+		case controlwire.CmdClusterIdentitySet:
+			if cmd.ClusterIdentitySet != nil {
+				select {
+				case c.identityCmds <- *cmd.ClusterIdentitySet:
+				default:
+				}
+			}
+		case controlwire.CmdBondingStateSync:
+			if cmd.BondingStateSync != nil {
+				select {
+				case c.bondingCmds <- *cmd.BondingStateSync:
+				default:
+				}
+			}
+		case controlwire.CmdRoamingAPAction:
+			if cmd.RoamingAPAction != nil {
+				select {
+				case c.apActionCmds <- *cmd.RoamingAPAction:
 				default:
 				}
 			}
@@ -582,6 +647,21 @@ func (r *unifiedRuntime) Start(ctx context.Context) error {
 		r.logger.Info("discovered audio devices", "count", len(initialAudio))
 	}
 
+	// Probe local Bluetooth adapter identity/modification capabilities (zero external helper processes).
+	var btAdapterPtr *domain.BTAdapterCapability
+	if !r.opts.Config.MockHID {
+		cap := bluetooth.ProbeLocalAdapter(r.opts.Config.DataDir)
+		btAdapterPtr = &cap
+		r.logger.Info("probed bluetooth adapter capability",
+			"available", cap.Available,
+			"name", cap.ControllerName,
+			"addr", cap.ActiveBDAddr,
+			"addr_type", cap.ActiveAddrType,
+			"can_static", cap.CanSetStaticAddr,
+			"can_public", cap.CanSetPublicAddr,
+		)
+	}
+
 	// Connect to antportd Hub control plane.
 	if err := r.opts.Control.Connect(runCtx, r.opts.Config.HubAddress); err != nil {
 		r.logger.Error("initial hub connect failed", "hub", r.opts.Config.HubAddress, "err", err)
@@ -601,6 +681,7 @@ func (r *unifiedRuntime) Start(ctx context.Context) error {
 		Endpoints:        r.LocalEndpoints(),
 		BluetoothDevices: btSnapshot,
 		AudioDevices:     audSnapshot,
+		BTAdapter:        btAdapterPtr,
 	}
 	if err := r.opts.Control.Register(runCtx, node); err != nil {
 		return err
@@ -1078,8 +1159,16 @@ func (r *unifiedRuntime) handleIncomingFrame(ctx context.Context, peerNodeID str
 
 func (r *unifiedRuntime) directiveLoop(ctx context.Context) {
 	var hkCh <-chan controlwire.HotkeyConfigPayload
-	if cc, ok := r.opts.Control.(*mTLSControlClient); ok {
-		hkCh = cc.HotkeyConfigs()
+	var idCh <-chan controlwire.ClusterIdentitySetPayload
+	var bondCh <-chan controlwire.BondingStatePayload
+	var actCh <-chan controlwire.RoamingAPActionPayload
+	var cc *mTLSControlClient
+	if client, ok := r.opts.Control.(*mTLSControlClient); ok {
+		cc = client
+		hkCh = client.HotkeyConfigs()
+		idCh = client.IdentityCommands()
+		bondCh = client.BondingCommands()
+		actCh = client.APActionCommands()
 	}
 	for {
 		select {
@@ -1094,6 +1183,45 @@ func (r *unifiedRuntime) directiveLoop(ctx context.Context) {
 				_ = r.hotkey.SetEscapeHotkey(cfg.EscapeHotkey)
 			}
 			_ = r.hotkey.SetSlots(cfg.Slots)
+		case cmd := <-idCh:
+			r.logger.Info("applying Bluetooth identity command", "addr", cmd.Addr, "addr_type", cmd.AddrType, "controller", cmd.ControllerIndex)
+			updatedCap, err := bluetooth.ApplyLocalIdentity(r.opts.Config.DataDir, cmd.ControllerIndex, cmd.Addr, cmd.AddrType)
+			res := controlwire.APIdentityResultPayload{
+				RequestID:  cmd.RequestID,
+				OK:         err == nil,
+				TargetAddr: domain.NormalizeMAC(cmd.Addr),
+				AddrType:   cmd.AddrType,
+				Adapter:    updatedCap,
+			}
+			if err != nil {
+				res.Error = err.Error()
+				r.logger.Warn("Bluetooth identity change failed", "addr", cmd.Addr, "addr_type", cmd.AddrType, "err", err)
+			} else {
+				r.logger.Info("Bluetooth identity updated", "active_addr", updatedCap.ActiveBDAddr, "active_type", updatedCap.ActiveAddrType)
+			}
+			if cc != nil {
+				_ = cc.SendIdentityResult(res)
+			}
+		case bcmd := <-bondCh:
+			if err := bluetooth.SyncLocalBondingState(r.opts.Config.DataDir, bcmd.State); err != nil {
+				r.logger.Warn("bonding state sync failed", "device_id", bcmd.DeviceID, "err", err)
+			} else {
+				r.logger.Info("bonding state synced locally", "device_id", bcmd.DeviceID, "mac", bcmd.State.DeviceMAC)
+			}
+		case acmd := <-actCh:
+			if err := bluetooth.ExecuteAPAction(r.opts.Config.DataDir, acmd, func(deviceID, mac, addrType string, rssi int32) {
+				if cc != nil {
+					_ = cc.SendBidReport(controlwire.RoamingBidReportPayload{
+						DeviceID:       deviceID,
+						DeviceMAC:      mac,
+						AddrType:       addrType,
+						RssiDBm:        rssi,
+						ObservedUnixMS: time.Now().UnixMilli(),
+					})
+				}
+			}); err != nil {
+				r.logger.Warn("roaming AP action failed", "action", acmd.Action, "mac", acmd.DeviceMAC, "err", err)
+			}
 		}
 	}
 }

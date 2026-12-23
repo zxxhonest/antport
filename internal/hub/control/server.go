@@ -15,6 +15,7 @@ import (
 	"antport/internal/controlwire"
 	"antport/internal/hub/domain"
 	"antport/internal/hub/registry"
+	"antport/internal/hub/roaming"
 	"antport/internal/hub/router"
 	"antport/internal/hub/store"
 	"antport/internal/security"
@@ -43,6 +44,7 @@ type hubControlServer struct {
 	ca           security.HubCA
 	reg          registry.Registry
 	coord        router.Coordinator
+	roam         roaming.Orchestrator
 	repo         store.Repository
 	escapeHotkey string
 	logger       *slog.Logger
@@ -161,6 +163,54 @@ func (s *hubControlServer) SendRouteCommand(ctx context.Context, cmd router.Rout
 			SessionToken:    cmd.SessionToken,
 			ModifierProfile: cmd.ModifierProfile,
 		},
+	})
+}
+
+func (s *hubControlServer) SetRoaming(r roaming.Orchestrator) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.roam = r
+}
+
+func (s *hubControlServer) SendIdentityCommand(ctx context.Context, nodeID string, cmd controlwire.ClusterIdentitySetPayload) error {
+	_ = ctx
+	s.mu.RLock()
+	ac, ok := s.conns[nodeID]
+	s.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("control: agent %s not connected", nodeID)
+	}
+	return ac.send(controlwire.HubCommand{
+		Type:               controlwire.CmdClusterIdentitySet,
+		ClusterIdentitySet: &cmd,
+	})
+}
+
+func (s *hubControlServer) SendBondingSync(ctx context.Context, nodeID string, payload controlwire.BondingStatePayload) error {
+	_ = ctx
+	s.mu.RLock()
+	ac, ok := s.conns[nodeID]
+	s.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("control: agent %s not connected", nodeID)
+	}
+	return ac.send(controlwire.HubCommand{
+		Type:             controlwire.CmdBondingStateSync,
+		BondingStateSync: &payload,
+	})
+}
+
+func (s *hubControlServer) SendAPAction(ctx context.Context, nodeID string, action controlwire.RoamingAPActionPayload) error {
+	_ = ctx
+	s.mu.RLock()
+	ac, ok := s.conns[nodeID]
+	s.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("control: agent %s not connected", nodeID)
+	}
+	return ac.send(controlwire.HubCommand{
+		Type:            controlwire.CmdRoamingAPAction,
+		RoamingAPAction: &action,
 	})
 }
 
@@ -301,6 +351,7 @@ func (s *hubControlServer) handleControlStream(ctx context.Context, conn *tls.Co
 		Endpoints:        reg.Endpoints,
 		BluetoothDevices: reg.BluetoothDevices,
 		AudioDevices:     reg.AudioDevices,
+		BTAdapter:        reg.BTAdapter,
 	}
 	if err := s.reg.RegisterAgent(ctx, node); err != nil {
 		_ = ac.send(controlwire.HubCommand{
@@ -387,6 +438,64 @@ func (s *hubControlServer) handleControlStream(ctx context.Context, conn *tls.Co
 		case controlwire.MsgRouteAck:
 			if msg.RouteAck != nil {
 				s.coord.HandleRouteAck(ctx, nodeID, msg.RouteAck.RouteID, msg.RouteAck.Epoch, msg.RouteAck.OK, msg.RouteAck.ActiveAddr, msg.RouteAck.PeerRTTUS, msg.RouteAck.ErrorMsg)
+			}
+		case controlwire.MsgAPCapability:
+			if msg.APCapability != nil {
+				type btAdapterUpdater interface {
+					UpdateBTAdapter(ctx context.Context, nodeID string, adapter domain.BTAdapterCapability) error
+				}
+				if u, ok := s.reg.(btAdapterUpdater); ok {
+					_ = u.UpdateBTAdapter(ctx, nodeID, msg.APCapability.Adapter)
+				}
+			}
+		case controlwire.MsgAPIdentityResult:
+			if msg.IdentityResult != nil {
+				s.mu.RLock()
+				roam := s.roam
+				s.mu.RUnlock()
+				if roam != nil {
+					roam.HandleIdentityResult(ctx, nodeID, *msg.IdentityResult)
+				}
+			}
+		case controlwire.MsgRoamingRSSIBatch:
+			if msg.RSSIBatch != nil && len(msg.RSSIBatch.Items) > 0 {
+				s.mu.RLock()
+				roam := s.roam
+				s.mu.RUnlock()
+				if roam != nil {
+					obs := make([]roaming.RssiObservation, 0, len(msg.RSSIBatch.Items))
+					for _, it := range msg.RSSIBatch.Items {
+						ts := time.Now().UTC()
+						if it.ObservedUnixMS > 0 {
+							ts = time.UnixMilli(it.ObservedUnixMS).UTC()
+						}
+						obs = append(obs, roaming.RssiObservation{
+							NodeID:    nodeID,
+							DeviceMAC: it.DeviceMAC,
+							RssiDBm:   it.RssiDBm,
+							Observed:  ts,
+						})
+					}
+					_, _ = roam.IngestRSSI(ctx, obs)
+				}
+			}
+		case controlwire.MsgRoamingBidReport:
+			if msg.BidReport != nil {
+				s.mu.RLock()
+				roam := s.roam
+				s.mu.RUnlock()
+				if roam != nil {
+					roam.HandleBidReport(ctx, nodeID, *msg.BidReport)
+				}
+			}
+		case controlwire.MsgBondingUpload:
+			if msg.BondingUpload != nil {
+				s.mu.RLock()
+				roam := s.roam
+				s.mu.RUnlock()
+				if roam != nil {
+					_ = roam.SaveAndSyncBondingState(ctx, msg.BondingUpload.DeviceID, msg.BondingUpload.State)
+				}
 			}
 		}
 	}

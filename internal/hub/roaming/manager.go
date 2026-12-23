@@ -34,10 +34,14 @@ type manager struct {
 	onNodeRefresh NodeRefreshSink
 	logger        *slog.Logger
 
-	cfg           domain.RoamingClusterConfig
-	devices       map[string]domain.RoamingDevice
-	localEpochs   map[string]uint16
-	lastRSSIEmit  time.Time
+	cfg          domain.RoamingClusterConfig
+	devices      map[string]domain.RoamingDevice
+	localEpochs  map[string]uint16
+	lastRSSIEmit time.Time
+
+	apDisp APDispatcher
+	vault  *BondingVault
+	bleFSM map[string]*bleDeviceFSM
 }
 
 // Options configures the roaming Orchestrator instance.
@@ -45,6 +49,8 @@ type Options struct {
 	Registry      registry.Registry
 	Repo          store.Repository
 	Coordinator   router.Coordinator
+	APDispatcher  APDispatcher
+	Vault         *BondingVault
 	OnEvent       EventSink
 	OnNodeRefresh NodeRefreshSink
 	Logger        *slog.Logger
@@ -56,16 +62,23 @@ func NewManager(opts Options) Orchestrator {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	vault := opts.Vault
+	if vault == nil {
+		vault, _ = NewBondingVault("")
+	}
 	m := &manager{
 		reg:           opts.Registry,
 		repo:          opts.Repo,
 		coord:         opts.Coordinator,
+		apDisp:        opts.APDispatcher,
+		vault:         vault,
 		onEvent:       opts.OnEvent,
 		onNodeRefresh: opts.OnNodeRefresh,
 		logger:        logger,
 		cfg:           domain.DefaultRoamingClusterConfig(),
 		devices:       make(map[string]domain.RoamingDevice),
 		localEpochs:   make(map[string]uint16),
+		bleFSM:        make(map[string]*bleDeviceFSM),
 	}
 
 	if m.repo != nil {
@@ -1063,8 +1076,21 @@ func (m *manager) IngestRSSI(ctx context.Context, batch []RssiObservation) ([]Ha
 	if shouldEmit {
 		m.emit("roaming.rssi.tick", tickItems)
 	}
-	_ = ctx
-	// Automatic hysteresis/bidding handover decisions are added in M3.2 (Track A) and M3.3 (Track B).
+	// Run Track A BLE soft-handover trigger evaluation using each device's latest observation timestamp.
+	latestByDev := make(map[string]time.Time, len(batch))
+	for _, obs := range batch {
+		did := domain.RoamingDeviceIDForMAC(domain.NormalizeMAC(obs.DeviceMAC))
+		ts := obs.Observed
+		if ts.IsZero() {
+			ts = now
+		}
+		if prev, exists := latestByDev[did]; !exists || ts.After(prev) {
+			latestByDev[did] = ts
+		}
+	}
+	for did, ts := range latestByDev {
+		m.evaluateBLETrigger(ctx, did, ts)
+	}
 	return nil, nil
 }
 

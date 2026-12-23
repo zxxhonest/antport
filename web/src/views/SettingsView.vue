@@ -45,6 +45,13 @@ async function saveRoamingPolicy(): Promise<void> {
   }
 }
 
+async function generateStaticForPolicy(): Promise<void> {
+  if (!roamDraft.value) return
+  const res = await antportApi.generateStaticAddr()
+  roamDraft.value.ble_policy.cluster_ble_addr = res.addr
+  roamDraft.value.ble_policy.addr_type = 'random'
+}
+
 async function copyJoinCmd(): Promise<void> {
   if (!token.value) return
   const cmd = `ant-agent join --hub ${token.value.hub_addr} --token ${token.value.token}`
@@ -123,7 +130,10 @@ async function copyJoinCmd(): Promise<void> {
         </div>
         <div class="field">
           <label class="field-label">集群虚拟 BLE 地址</label>
-          <input v-model="roamDraft.ble_policy.cluster_ble_addr" class="input mono" />
+          <div style="display: flex; gap: 6px">
+            <input v-model="roamDraft.ble_policy.cluster_ble_addr" class="input mono" style="flex: 1" />
+            <button type="button" class="btn btn-sm" @click="generateStaticForPolicy">随机生成</button>
+          </div>
         </div>
         <div class="field">
           <label class="field-label">掉线触发阈值 (dBm)</label>

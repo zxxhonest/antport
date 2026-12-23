@@ -112,8 +112,9 @@ type AgentNode struct {
 	CtrlRTTUS        int32             `json:"ctrl_rtt_us"`
 	LastSeenAt       time.Time         `json:"last_seen_at"`
 	Endpoints        []Endpoint        `json:"endpoints"`
-	BluetoothDevices []BTDeviceInfo    `json:"bluetooth_devices,omitempty"`
-	AudioDevices     []AudioDeviceInfo `json:"audio_devices,omitempty"`
+	BluetoothDevices []BTDeviceInfo       `json:"bluetooth_devices,omitempty"`
+	AudioDevices     []AudioDeviceInfo    `json:"audio_devices,omitempty"`
+	BTAdapter        *BTAdapterCapability `json:"bt_adapter,omitempty"`
 }
 
 // LogicalDevice anchors a physical peripheral across AP roaming transitions (Phase 3).

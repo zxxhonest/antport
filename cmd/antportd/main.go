@@ -130,11 +130,16 @@ func runServe(args []string) error {
 			Payload:   rt,
 		})
 	}
+	vault, err := roaming.NewBondingVault(cfg.DataDir)
+	if err != nil {
+		return fmt.Errorf("init roaming vault: %w", err)
+	}
 	coord = router.NewCoordinator(reg, repo, nil, onRouteEvent, logger)
 	roamMgr = roaming.NewManager(roaming.Options{
 		Registry:    reg,
 		Repo:        repo,
 		Coordinator: coord,
+		Vault:       vault,
 		OnEvent: func(evtType string, payload any) {
 			broadcaster.Publish(api.EventMessage{
 				Type:      evtType,
@@ -160,6 +165,13 @@ func runServe(args []string) error {
 	if ds, ok := coord.(dispatcherSetter); ok {
 		ds.SetDispatcher(ctrlSrv)
 	}
+	type roamingSetter interface {
+		SetRoaming(roaming.Orchestrator)
+	}
+	if rs, ok := ctrlSrv.(roamingSetter); ok {
+		rs.SetRoaming(roamMgr)
+	}
+	roamMgr.SetAPDispatcher(ctrlSrv)
 	if err := ctrlSrv.Start(ctx); err != nil {
 		return err
 	}

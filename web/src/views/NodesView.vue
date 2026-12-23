@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { reactive, ref } from 'vue'
 import { antportApi } from '@/api/client'
-import type { AudioDeviceDTO, BTDeviceDTO, ShareMode } from '@/api/types'
+import type { AgentNodeDTO, AudioDeviceDTO, BTDeviceDTO, ShareMode } from '@/api/types'
 import { useTopologyStore } from '@/stores/topology'
 
 const store = useTopologyStore()
@@ -9,6 +9,9 @@ const store = useTopologyStore()
 const filterTab = ref<'all' | 'bt' | 'audio'>('all')
 const targetNode = reactive<Record<string, string>>({})
 const shareMode = reactive<Record<string, ShareMode>>({})
+const idAddr = reactive<Record<string, string>>({})
+const idType = reactive<Record<string, 'random' | 'public'>>({})
+const idBusy = reactive<Record<string, boolean>>({})
 const statusMsg = ref('')
 const errMsg = ref('')
 
@@ -95,6 +98,59 @@ async function removeNode(nodeId: string): Promise<void> {
   await store.refreshAll()
 }
 
+function getIdentityType(n: AgentNodeDTO): 'random' | 'public' {
+  if (idType[n.node_id]) return idType[n.node_id]
+  if (n.bt_adapter?.can_set_static_addr) return 'random'
+  if (n.bt_adapter?.can_set_public_addr) return 'public'
+  return 'random'
+}
+
+function setIdentityType(nodeId: string, t: 'random' | 'public'): void {
+  idType[nodeId] = t
+}
+
+function getIdentityAddr(n: AgentNodeDTO): string {
+  return idAddr[n.node_id] ?? store.roamingConfig?.ble_policy?.cluster_ble_addr ?? ''
+}
+
+async function fillRandomStaticAddr(nodeId: string): Promise<void> {
+  const res = await antportApi.generateStaticAddr()
+  idType[nodeId] = 'random'
+  idAddr[nodeId] = res.addr
+}
+
+function fillClusterAddr(n: AgentNodeDTO): void {
+  const cfg = store.roamingConfig?.ble_policy
+  if (!cfg) return
+  idType[n.node_id] = cfg.addr_type
+  idAddr[n.node_id] = cfg.cluster_ble_addr
+}
+
+async function applyBTIdentity(n: AgentNodeDTO): Promise<void> {
+  statusMsg.value = ''
+  errMsg.value = ''
+  const addrType = getIdentityType(n)
+  const addr = getIdentityAddr(n).trim()
+  if (!addr) {
+    errMsg.value = '请输入要下发的蓝牙地址'
+    return
+  }
+  idBusy[n.node_id] = true
+  try {
+    await antportApi.setNodeBTIdentity(n.node_id, {
+      controller_index: n.bt_adapter?.controller_index ?? 0,
+      addr,
+      addr_type: addrType
+    })
+    statusMsg.value = `已向「${n.name}」下发 ${addrType === 'random' ? 'BLE Static Random' : 'Public'} 地址修改指令：${addr}`
+    await store.refreshAll()
+  } catch (e) {
+    errMsg.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    idBusy[n.node_id] = false
+  }
+}
+
 async function promoteToRoaming(dev: BTDeviceDTO, ownerNodeId: string): Promise<void> {
   statusMsg.value = ''
   errMsg.value = ''
@@ -154,6 +210,103 @@ async function promoteToRoaming(dev: BTDeviceDTO, ownerNodeId: string): Promise<
 
         <div class="mono" style="font-size: 11px; color: var(--text-muted); margin-bottom: 12px; word-break: break-all">
           {{ (n.data_plane_addrs ?? []).join(' · ') || '-' }}
+        </div>
+
+        <!-- Bluetooth Adapter Identity & Modification Capabilities (M3.2) -->
+        <div class="sub-card" style="margin-bottom: 12px">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px">
+            <span class="field-label" style="font-weight: 600">蓝牙适配器与地址修改能力</span>
+            <span
+              v-if="n.bt_adapter?.last_identity_status"
+              class="badge"
+              :class="n.bt_adapter.last_identity_status === 'OK' ? 'badge-ok' : n.bt_adapter.last_identity_status === 'APPLYING' ? 'badge-accent' : 'badge-warn'"
+            >
+              {{ n.bt_adapter.last_identity_status === 'OK' ? '地址已生效' : n.bt_adapter.last_identity_status === 'APPLYING' ? '下发中...' : '修改失败' }}
+            </span>
+          </div>
+
+          <div v-if="!n.bt_adapter" style="font-size: 12px; color: var(--text-muted)">
+            尚未收到适配器能力上报（请升级该节点 ant-agent 至 M3.2）
+          </div>
+
+          <template v-else>
+            <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px">
+              <span class="badge" :class="n.bt_adapter.can_set_static_addr ? 'badge-ok' : 'badge-off'">
+                Static Random：{{ n.bt_adapter.can_set_static_addr ? '支持' : '不支持' }}
+              </span>
+              <span class="badge" :class="n.bt_adapter.can_set_public_addr ? 'badge-ok' : 'badge-off'">
+                Public 地址：{{ n.bt_adapter.can_set_public_addr ? '支持' : '不支持' }}
+              </span>
+              <span v-if="n.bt_adapter.available" class="badge badge-accent">
+                当前：{{ n.bt_adapter.active_addr_type || 'public' }}
+              </span>
+            </div>
+
+            <div v-if="n.bt_adapter.available" class="mono" style="font-size: 11px; color: var(--text-muted); margin-bottom: 6px; word-break: break-all">
+              {{ n.bt_adapter.controller_name || 'hci' + n.bt_adapter.controller_index }}
+              · 当前 {{ n.bt_adapter.active_bd_addr || '-' }}
+              <template v-if="n.bt_adapter.native_bd_addr && n.bt_adapter.native_bd_addr !== n.bt_adapter.active_bd_addr">
+                · 出厂 {{ n.bt_adapter.native_bd_addr }}
+              </template>
+            </div>
+
+            <div v-if="n.bt_adapter.reason" style="font-size: 11px; color: var(--text-muted); margin-bottom: 6px; line-height: 1.45">
+              {{ n.bt_adapter.reason }}
+            </div>
+            <div v-if="n.bt_adapter.last_identity_error" style="font-size: 11px; color: #fca5a5; margin-bottom: 6px; line-height: 1.45">
+              最近错误：{{ n.bt_adapter.last_identity_error }}
+            </div>
+
+            <div
+              v-if="n.status === 'ONLINE' && (n.bt_adapter.can_set_static_addr || n.bt_adapter.can_set_public_addr)"
+              style="display: flex; flex-direction: column; gap: 8px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border)"
+            >
+              <div class="segmented">
+                <button
+                  type="button"
+                  :disabled="!n.bt_adapter.can_set_static_addr"
+                  :class="{ active: getIdentityType(n) === 'random' }"
+                  @click="setIdentityType(n.node_id, 'random')"
+                >
+                  Static Random
+                </button>
+                <button
+                  type="button"
+                  :disabled="!n.bt_adapter.can_set_public_addr"
+                  :class="{ active: getIdentityType(n) === 'public' }"
+                  @click="setIdentityType(n.node_id, 'public')"
+                >
+                  Public 地址
+                </button>
+              </div>
+              <div style="display: flex; gap: 6px; flex-wrap: wrap">
+                <input
+                  :value="getIdentityAddr(n)"
+                  class="input mono"
+                  style="flex: 1; min-width: 155px"
+                  placeholder="C2:4A:7E:91:3B:05"
+                  @input="idAddr[n.node_id] = ($event.target as HTMLInputElement).value"
+                />
+                <button
+                  v-if="getIdentityType(n) === 'random'"
+                  type="button"
+                  class="btn btn-sm"
+                  @click="fillRandomStaticAddr(n.node_id)"
+                >
+                  随机
+                </button>
+                <button type="button" class="btn btn-sm" @click="fillClusterAddr(n)">集群地址</button>
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  :disabled="idBusy[n.node_id]"
+                  @click="applyBTIdentity(n)"
+                >
+                  {{ idBusy[n.node_id] ? '下发中...' : '下发修改' }}
+                </button>
+              </div>
+            </div>
+          </template>
         </div>
 
         <!-- Bluetooth Devices -->

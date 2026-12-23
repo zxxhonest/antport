@@ -221,6 +221,17 @@ export const useTopologyStore = defineStore('topology', () => {
         }
         break
       }
+      case 'roaming.identity.result': {
+        const p = evt.payload as {
+          node_id: string
+          adapter?: AgentNodeDTO['bt_adapter']
+        }
+        if (p?.node_id && p.adapter) {
+          const node = nodes.value.find((n) => n.node_id === p.node_id)
+          if (node) node.bt_adapter = p.adapter
+        }
+        break
+      }
       case 'roaming.rssi.tick': {
         const ticks = evt.payload as Array<{
           device_id: string

@@ -279,5 +279,9 @@ func cloneNode(n domain.AgentNode) domain.AgentNode {
 		copy(aud, n.AudioDevices)
 		n.AudioDevices = aud
 	}
+	if n.BTAdapter != nil {
+		cp := *n.BTAdapter
+		n.BTAdapter = &cp
+	}
 	return n
 }

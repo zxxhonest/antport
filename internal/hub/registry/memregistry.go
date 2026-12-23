@@ -330,6 +330,32 @@ func (r *memRegistry) UpdateAudioDevices(ctx context.Context, nodeID string, dev
 	return nil
 }
 
+func (r *memRegistry) UpdateBTAdapter(ctx context.Context, nodeID string, adapter domain.BTAdapterCapability) error {
+	now := time.Now().UTC()
+	adapter.UpdatedAt = now
+	r.mu.Lock()
+	node, ok := r.nodes[nodeID]
+	if !ok {
+		r.mu.Unlock()
+		return nil
+	}
+	cp := adapter
+	node.BTAdapter = &cp
+	node.LastSeenAt = now
+	r.nodes[nodeID] = node
+	r.publishLocked(TopologyEvent{
+		Type:      "endpoint.updated",
+		Timestamp: now,
+		NodeID:    nodeID,
+		Payload:   cloneNode(node),
+	})
+	r.mu.Unlock()
+	if r.store != nil {
+		return r.store.UpsertNode(ctx, node)
+	}
+	return nil
+}
+
 func cloneNode(n domain.AgentNode) domain.AgentNode {
 	if n.DataPlaneAddrs != nil {
 		n.DataPlaneAddrs = append([]string(nil), n.DataPlaneAddrs...)
@@ -348,6 +374,10 @@ func cloneNode(n domain.AgentNode) domain.AgentNode {
 		aud := make([]domain.AudioDeviceInfo, len(n.AudioDevices))
 		copy(aud, n.AudioDevices)
 		n.AudioDevices = aud
+	}
+	if n.BTAdapter != nil {
+		cp := *n.BTAdapter
+		n.BTAdapter = &cp
 	}
 	return n
 }

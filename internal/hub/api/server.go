@@ -75,6 +75,8 @@ func NewServer(opts Options) Server {
 	mux.HandleFunc("/api/v1/hotkeys", s.handleHotkeys)
 	mux.HandleFunc("/api/v1/tokens", s.handleTokens)
 	mux.HandleFunc("/api/v1/roaming/config", s.handleRoamingConfig)
+	mux.HandleFunc("/api/v1/roaming/cluster/apply-identity", s.handleClusterApplyIdentity)
+	mux.HandleFunc("/api/v1/roaming/cluster/generate-static-addr", s.handleGenerateStaticAddr)
 	mux.HandleFunc("/api/v1/roaming/devices", s.handleRoamingDevices)
 	mux.HandleFunc("/api/v1/roaming/devices/onboard", s.handleRoamingOnboard)
 	mux.HandleFunc("/api/v1/roaming/devices/", s.handleRoamingDeviceByID)
@@ -178,8 +180,18 @@ func (s *httpServer) handleNodes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *httpServer) handleNodeByID(w http.ResponseWriter, r *http.Request) {
-	nodeID := strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/")
-	if nodeID == "" {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		http.NotFound(w, r)
+		return
+	}
+	nodeID := parts[0]
+	if len(parts) == 2 && parts[1] == "bt-identity" {
+		s.handleNodeBTIdentity(w, r, nodeID)
+		return
+	}
+	if len(parts) > 1 {
 		http.NotFound(w, r)
 		return
 	}
@@ -389,11 +401,16 @@ func writeRoamingErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, roaming.ErrDeviceNotFound):
 		http.Error(w, err.Error(), http.StatusNotFound)
-	case errors.Is(err, roaming.ErrInvalidMAC):
+	case errors.Is(err, roaming.ErrInvalidMAC),
+		errors.Is(err, roaming.ErrAddrTypeInvalid),
+		errors.Is(err, roaming.ErrAddrFormatInvalid):
 		http.Error(w, err.Error(), http.StatusBadRequest)
+	case errors.Is(err, roaming.ErrAPDispatcherMissing):
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 	case errors.Is(err, roaming.ErrAPNotSupported),
 		errors.Is(err, roaming.ErrAPEndpointMissing),
 		errors.Is(err, roaming.ErrConsumerNodeOffline),
+		errors.Is(err, roaming.ErrNodeNotFound),
 		errors.Is(err, roaming.ErrHandoverNotReady):
 		http.Error(w, err.Error(), http.StatusConflict)
 	default:
@@ -531,7 +548,88 @@ func (s *httpServer) handleRoamingDeviceByID(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	if len(parts) == 2 && parts[1] == "bonding" {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var st domain.BondingState
+		if err := json.NewDecoder(r.Body).Decode(&st); err != nil {
+			http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := s.opts.Roaming.SaveAndSyncBondingState(r.Context(), deviceID, st); err != nil {
+			writeRoamingErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": "synced", "device_id": deviceID})
+		return
+	}
+
 	http.NotFound(w, r)
+}
+
+func (s *httpServer) handleNodeBTIdentity(w http.ResponseWriter, r *http.Request, nodeID string) {
+	if !s.requireRoaming(w) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req roaming.IdentityCommandRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	cmd, err := s.opts.Roaming.ApplyIdentityToNode(r.Context(), nodeID, req)
+	if err != nil {
+		writeRoamingErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"node_id":    nodeID,
+		"request_id": cmd.RequestID,
+		"addr":       cmd.Addr,
+		"addr_type":  cmd.AddrType,
+		"status":     "APPLYING",
+	})
+}
+
+func (s *httpServer) handleClusterApplyIdentity(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRoaming(w) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		NodeIDs  []string `json:"node_ids,omitempty"`
+		Addr     string   `json:"addr,omitempty"`
+		AddrType string   `json:"addr_type,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	res, err := s.opts.Roaming.ApplyClusterIdentity(r.Context(), req.NodeIDs, req.Addr, req.AddrType)
+	if err != nil {
+		writeRoamingErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, res)
+}
+
+func (s *httpServer) handleGenerateStaticAddr(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"addr":      domain.GenerateStaticRandomMAC(),
+		"addr_type": "random",
+	})
 }
 
 func (s *httpServer) handleRoamingRSSI(w http.ResponseWriter, r *http.Request) {

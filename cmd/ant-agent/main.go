@@ -205,6 +205,13 @@ func runDevices(args []string) {
 	} else {
 		fmt.Printf("[CLIENT SINK]   unavailable: %v\n", err)
 	}
+	btCap := bluetooth.ProbeLocalAdapter("")
+	fmt.Printf("[BT ADAPTER]    available=%v  name=%q  addr=%s (%s)  static_random=%v  public=%v\n",
+		btCap.Available, btCap.ControllerName, btCap.ActiveBDAddr, btCap.ActiveAddrType,
+		btCap.CanSetStaticAddr, btCap.CanSetPublicAddr)
+	if btCap.Reason != "" {
+		fmt.Printf("                note: %s\n", btCap.Reason)
+	}
 	btDevs, err := bluetooth.ScanConnectedDevices()
 	if err != nil {
 		fmt.Printf("[BLUETOOTH]     scan error: %v\n", err)

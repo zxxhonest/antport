@@ -104,6 +104,94 @@ func DefaultRoamingClusterConfig() RoamingClusterConfig {
 	}
 }
 
+// BTAdapterCapability describes a host's Bluetooth controller identity and runtime
+// address-modification capabilities probed via native OS APIs (zero external helper processes).
+type BTAdapterCapability struct {
+	Available          bool      `json:"available"`
+	ControllerIndex    uint16    `json:"controller_index"`
+	ControllerName     string    `json:"controller_name,omitempty"`
+	NativeBDAddr       string    `json:"native_bd_addr,omitempty"`
+	ActiveBDAddr       string    `json:"active_bd_addr,omitempty"`
+	ActiveAddrType     string    `json:"active_addr_type,omitempty"` // "public" | "random"
+	Powered            bool      `json:"powered"`
+	LESupported        bool      `json:"le_supported"`
+	LEEnabled          bool      `json:"le_enabled"`
+	CanSetStaticAddr   bool      `json:"can_set_static_addr"`
+	CanSetPublicAddr   bool      `json:"can_set_public_addr"`
+	SupportedSettings  uint32    `json:"supported_settings,omitempty"`
+	CurrentSettings    uint32    `json:"current_settings,omitempty"`
+	SupportedOptions   uint32    `json:"supported_options,omitempty"`
+	MissingOptions     uint32    `json:"missing_options,omitempty"`
+	Manufacturer       uint16    `json:"manufacturer,omitempty"`
+	BluetoothVersion   uint8     `json:"bluetooth_version,omitempty"`
+	Reason             string    `json:"reason,omitempty"`
+	LastIdentityStatus string    `json:"last_identity_status,omitempty"` // "" | "APPLYING" | "OK" | "FAILED"
+	LastIdentityError  string    `json:"last_identity_error,omitempty"`
+	UpdatedAt          time.Time `json:"updated_at,omitempty"`
+}
+
+// BondingState holds the serialized BLE cryptographic context synced across Track A AP nodes.
+type BondingState struct {
+	DeviceMAC      string `json:"device_mac"`
+	ClusterMAC     string `json:"cluster_mac"`
+	AddressType    string `json:"address_type"` // "public" | "random"
+	LTKHex         string `json:"ltk_hex,omitempty"`
+	ERand          uint64 `json:"erand,omitempty"`
+	EDIV           uint16 `json:"ediv,omitempty"`
+	KeySize        uint8  `json:"key_size,omitempty"`
+	Authenticated  bool   `json:"authenticated,omitempty"`
+	IRKHex         string `json:"irk_hex,omitempty"`
+	BlueZInfo      string `json:"bluez_info,omitempty"`
+	GATTCache      []byte `json:"gatt_cache,omitempty"`
+	GATTCacheVer   int    `json:"gatt_cache_ver,omitempty"`
+}
+
+// IsValidStaticRandomMAC checks BLE Static Random Address rules: 6 octets, top two bits == 11
+// (first hex nibble in C/D/E/F), and lower 46 bits neither all 0 nor all 1.
+func IsValidStaticRandomMAC(mac string) bool {
+	b, ok := parseMACBytes(mac)
+	if !ok {
+		return false
+	}
+	if (b[0] & 0xC0) != 0xC0 {
+		return false
+	}
+	allZero := (b[0]&0x3F) == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 0 && b[5] == 0
+	allOne := (b[0]&0x3F) == 0x3F && b[1] == 0xFF && b[2] == 0xFF && b[3] == 0xFF && b[4] == 0xFF && b[5] == 0xFF
+	return !allZero && !allOne
+}
+
+// IsValidPublicMAC checks that mac is a valid non-zero, non-broadcast 6-octet BD_ADDR.
+func IsValidPublicMAC(mac string) bool {
+	b, ok := parseMACBytes(mac)
+	if !ok {
+		return false
+	}
+	allZero := b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 0 && b[5] == 0
+	allOne := b[0] == 0xFF && b[1] == 0xFF && b[2] == 0xFF && b[3] == 0xFF && b[4] == 0xFF && b[5] == 0xFF
+	return !allZero && !allOne
+}
+
+func parseMACBytes(mac string) ([6]byte, bool) {
+	var out [6]byte
+	norm := NormalizeMAC(mac)
+	parts := strings.Split(norm, ":")
+	if len(parts) != 6 {
+		return out, false
+	}
+	for i, p := range parts {
+		if len(p) != 2 {
+			return out, false
+		}
+		var v uint8
+		if _, err := fmt.Sscanf(p, "%02X", &v); err != nil {
+			return out, false
+		}
+		out[i] = v
+	}
+	return out, true
+}
+
 // GenerateStaticRandomMAC returns a valid 48-bit BLE Static Random Address (MSBs == 11,
 // first nibble in C/D/E/F, lower 46 bits neither all 0 nor all 1).
 func GenerateStaticRandomMAC() string {

@@ -52,6 +52,30 @@ export interface AudioDeviceDTO {
   system_path?: string
 }
 
+export interface BTAdapterCapabilityDTO {
+  available: boolean
+  controller_index: number
+  controller_name?: string
+  native_bd_addr?: string
+  active_bd_addr?: string
+  active_addr_type?: 'public' | 'random'
+  powered: boolean
+  le_supported: boolean
+  le_enabled: boolean
+  can_set_static_addr: boolean
+  can_set_public_addr: boolean
+  supported_settings?: number
+  current_settings?: number
+  supported_options?: number
+  missing_options?: number
+  manufacturer?: number
+  bluetooth_version?: number
+  reason?: string
+  last_identity_status?: '' | 'APPLYING' | 'OK' | 'FAILED'
+  last_identity_error?: string
+  updated_at?: string
+}
+
 export interface AgentNodeDTO {
   node_id: string
   name: string
@@ -65,6 +89,20 @@ export interface AgentNodeDTO {
   endpoints: EndpointDTO[]
   bluetooth_devices?: BTDeviceDTO[]
   audio_devices?: AudioDeviceDTO[]
+  bt_adapter?: BTAdapterCapabilityDTO
+}
+
+export interface IdentityCommandRequest {
+  controller_index?: number
+  addr: string
+  addr_type: 'random' | 'public'
+}
+
+export interface ClusterIdentityResultDTO {
+  cluster_addr: string
+  addr_type: 'random' | 'public'
+  dispatched: string[]
+  skipped?: Record<string, string>
 }
 
 export interface RouteDTO {
@@ -237,6 +275,9 @@ export interface ServerEvent<T = unknown> {
     | 'roaming.device.deleted'
     | 'roaming.handover.started'
     | 'roaming.handover.completed'
+    | 'roaming.handover.fallback'
+    | 'roaming.identity.dispatched'
+    | 'roaming.identity.result'
     | 'roaming.rssi.tick'
   timestamp: string
   payload: T

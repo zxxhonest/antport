@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { antportApi } from '@/api/client'
 import RoamingDeviceCard from '@/components/RoamingDeviceCard.vue'
-import type { RoamingTrack } from '@/api/types'
+import type { AgentNodeDTO, RoamingTrack } from '@/api/types'
 import { useTopologyStore } from '@/stores/topology'
 
 const store = useTopologyStore()
@@ -11,6 +11,83 @@ const trackFilter = ref<'all' | RoamingTrack>('all')
 const showAddPanel = ref(false)
 const formMsg = ref('')
 const formErr = ref('')
+
+// Cluster identity formation state (M3.2)
+const clusterAddr = ref('')
+const clusterAddrType = ref<'random' | 'public'>('random')
+const clusterBusy = ref(false)
+const clusterMsg = ref('')
+const clusterErr = ref('')
+
+watch(
+  () => store.roamingConfig,
+  (cfg) => {
+    if (cfg && !clusterAddr.value) {
+      clusterAddr.value = cfg.ble_policy.cluster_ble_addr
+      clusterAddrType.value = cfg.ble_policy.addr_type
+    }
+  },
+  { immediate: true }
+)
+
+function normMAC(m?: string): string {
+  return (m ?? '').trim().replace(/-/g, ':').toUpperCase()
+}
+
+function apClusterStatus(n: AgentNodeDTO): { label: string; cls: string } {
+  if (n.status !== 'ONLINE') return { label: '离线', cls: 'badge-off' }
+  if (!n.bt_adapter?.available) return { label: '无蓝牙', cls: 'badge-off' }
+  const target = normMAC(clusterAddr.value)
+  const cur = normMAC(n.bt_adapter.active_bd_addr)
+  if (target && cur === target && n.bt_adapter.active_addr_type === clusterAddrType.value) {
+    return { label: '已对齐', cls: 'badge-ok' }
+  }
+  const canMod = clusterAddrType.value === 'random' ? n.bt_adapter.can_set_static_addr : n.bt_adapter.can_set_public_addr
+  if (n.bt_adapter.last_identity_status === 'APPLYING') return { label: '下发中', cls: 'badge-accent' }
+  if (!canMod) return { label: '不可改', cls: 'badge-warn' }
+  return { label: '待下发', cls: 'badge-accent' }
+}
+
+async function generateClusterStatic(): Promise<void> {
+  const res = await antportApi.generateStaticAddr()
+  clusterAddr.value = res.addr
+  clusterAddrType.value = 'random'
+}
+
+async function applyClusterIdentityAll(): Promise<void> {
+  clusterMsg.value = ''
+  clusterErr.value = ''
+  clusterBusy.value = true
+  try {
+    const res = await antportApi.applyClusterIdentity({
+      addr: clusterAddr.value.trim(),
+      addr_type: clusterAddrType.value
+    })
+    const skipCount = Object.keys(res.skipped ?? {}).length
+    clusterMsg.value = `已向 ${res.dispatched.length} 个 AP 下发 ${res.cluster_addr} (${res.addr_type})${skipCount > 0 ? `，跳过 ${skipCount} 个节点` : ''}。`
+    await store.refreshAll()
+  } catch (e) {
+    clusterErr.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    clusterBusy.value = false
+  }
+}
+
+async function applyIdentitySingle(n: AgentNodeDTO): Promise<void> {
+  clusterMsg.value = ''
+  clusterErr.value = ''
+  try {
+    await antportApi.setNodeBTIdentity(n.node_id, {
+      controller_index: n.bt_adapter?.controller_index ?? 0,
+      addr: clusterAddr.value.trim(),
+      addr_type: clusterAddrType.value
+    })
+    clusterMsg.value = `已向「${n.name}」单独下发 ${clusterAddr.value.trim()} (${clusterAddrType.value})。`
+    await store.refreshAll()
+  } catch (e) {
+    clusterErr.value = e instanceof Error ? e.message : String(e)
+  }
+}
 
 const form = ref({
   device_mac: '',
@@ -153,16 +230,76 @@ function onRemoved(): void {
       </div>
     </div>
 
-    <!-- Cluster Identity Strip -->
-    <div v-if="store.roamingConfig" class="identity-strip">
-      <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-        <span class="badge badge-accent">集群身份</span>
-        <strong>{{ identityModeLabel }}</strong>
-        <span class="mono" style="color: var(--text-muted)">
-          {{ store.roamingConfig.ble_policy.cluster_ble_addr }} ({{ store.roamingConfig.ble_policy.addr_type }})
-        </span>
+    <!-- Cluster Identity & AP Formation Card (M3.2) -->
+    <div v-if="store.roamingConfig" class="card" style="margin-bottom: 14px">
+      <div class="section-title" style="flex-wrap: wrap">
+        <span>BLE 蓝牙 AP 集群组建</span>
+        <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap">
+          <span class="badge badge-accent">{{ identityModeLabel }}</span>
+          <RouterLink to="/settings" style="color: var(--accent); font-size: 12px; font-weight: 500">高级策略 →</RouterLink>
+        </div>
       </div>
-      <RouterLink to="/settings" style="color: var(--accent); font-weight: 500">策略设置 →</RouterLink>
+
+      <div class="form-grid" style="margin-bottom: 10px">
+        <div class="field">
+          <label class="field-label">目标集群地址类型</label>
+          <div class="segmented" style="width: 100%">
+            <button type="button" :class="{ active: clusterAddrType === 'random' }" @click="clusterAddrType = 'random'">
+              Static Random (推荐)
+            </button>
+            <button type="button" :class="{ active: clusterAddrType === 'public' }" @click="clusterAddrType = 'public'">
+              Public 公共地址
+            </button>
+          </div>
+        </div>
+        <div class="field">
+          <label class="field-label">集群统一蓝牙地址</label>
+          <div style="display: flex; gap: 6px">
+            <input v-model="clusterAddr" class="input mono" style="flex: 1" placeholder="C2:4A:7E:91:3B:05" />
+            <button v-if="clusterAddrType === 'random'" type="button" class="btn btn-sm" @click="generateClusterStatic">
+              随机生成
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <button class="btn btn-primary btn-block" :disabled="clusterBusy" style="margin-bottom: 12px" @click="applyClusterIdentityAll">
+        {{ clusterBusy ? '下发中...' : '一键下发并组建 BLE AP 集群' }}
+      </button>
+
+      <div v-if="clusterErr" class="error-banner" style="margin-bottom: 10px">{{ clusterErr }}</div>
+      <div v-if="clusterMsg" class="notice-ok" style="margin-bottom: 10px">{{ clusterMsg }}</div>
+
+      <div v-if="store.nodes.length > 0" class="ap-cap-list">
+        <div v-for="n in store.nodes" :key="'cap-' + n.node_id" class="ap-cap-row">
+          <div style="min-width: 0">
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+              <strong>{{ n.name }}</strong>
+              <span class="badge badge-off">{{ n.os_type }}</span>
+              <span class="badge" :class="apClusterStatus(n).cls">{{ apClusterStatus(n).label }}</span>
+            </div>
+            <div class="mono" style="font-size: 11px; color: var(--text-muted); margin-top: 3px; word-break: break-all">
+              当前: {{ n.bt_adapter?.active_bd_addr || '未上报' }} ({{ n.bt_adapter?.active_addr_type || '-' }})
+            </div>
+          </div>
+          <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end">
+            <span class="badge" :class="n.bt_adapter?.can_set_static_addr ? 'badge-ok' : 'badge-off'">
+              Static {{ n.bt_adapter?.can_set_static_addr ? '✓' : '✕' }}
+            </span>
+            <span class="badge" :class="n.bt_adapter?.can_set_public_addr ? 'badge-ok' : 'badge-off'">
+              Public {{ n.bt_adapter?.can_set_public_addr ? '✓' : '✕' }}
+            </span>
+            <button
+              v-if="n.status === 'ONLINE' && ((clusterAddrType === 'random' && n.bt_adapter?.can_set_static_addr) || (clusterAddrType === 'public' && n.bt_adapter?.can_set_public_addr))"
+              type="button"
+              class="btn btn-sm"
+              @click="applyIdentitySingle(n)"
+            >
+              下发
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div v-if="formErr" class="error-banner">{{ formErr }}</div>

@@ -9,9 +9,11 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"antport/internal/controlwire"
 	"antport/internal/hub/api"
 	"antport/internal/hub/domain"
 	"antport/internal/hub/registry"
@@ -503,4 +505,248 @@ func findNode(t *testing.T, nodes []domain.AgentNode, id string) domain.AgentNod
 	}
 	t.Fatalf("node %s not found in %+v", id, nodes)
 	return domain.AgentNode{}
+}
+
+type fakeAPDispatcher struct {
+	mu      sync.Mutex
+	idCmds  map[string][]controlwire.ClusterIdentitySetPayload
+	bonds   map[string][]controlwire.BondingStatePayload
+	actions map[string][]controlwire.RoamingAPActionPayload
+}
+
+func newFakeAPDispatcher() *fakeAPDispatcher {
+	return &fakeAPDispatcher{
+		idCmds:  make(map[string][]controlwire.ClusterIdentitySetPayload),
+		bonds:   make(map[string][]controlwire.BondingStatePayload),
+		actions: make(map[string][]controlwire.RoamingAPActionPayload),
+	}
+}
+
+func (f *fakeAPDispatcher) SendIdentityCommand(ctx context.Context, nodeID string, cmd controlwire.ClusterIdentitySetPayload) error {
+	_ = ctx
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.idCmds[nodeID] = append(f.idCmds[nodeID], cmd)
+	return nil
+}
+
+func (f *fakeAPDispatcher) SendBondingSync(ctx context.Context, nodeID string, payload controlwire.BondingStatePayload) error {
+	_ = ctx
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.bonds[nodeID] = append(f.bonds[nodeID], payload)
+	return nil
+}
+
+func (f *fakeAPDispatcher) SendAPAction(ctx context.Context, nodeID string, action controlwire.RoamingAPActionPayload) error {
+	_ = ctx
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.actions[nodeID] = append(f.actions[nodeID], action)
+	return nil
+}
+
+func TestM32_Vault_IdentityCommands_And_ClusterFormation(t *testing.T) {
+	ctx := context.Background()
+	vault, err := roaming.NewBondingVault(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewBondingVault: %v", err)
+	}
+	orig := domain.BondingState{
+		DeviceMAC:   "F4:EE:25:4E:46:6D",
+		ClusterMAC:  "C2:4A:7E:91:3B:05",
+		AddressType: "random",
+		LTKHex:      "00112233445566778899AABBCCDDEEFF",
+		IRKHex:      "FFEEDDCCBBAA99887766554433221100",
+		EDIV:        19,
+		ERand:       987654,
+	}
+	sealed, err := vault.Seal(orig)
+	if err != nil {
+		t.Fatalf("vault Seal: %v", err)
+	}
+	opened, err := vault.Open(sealed)
+	if err != nil {
+		t.Fatalf("vault Open: %v", err)
+	}
+	if opened.LTKHex != orig.LTKHex || opened.IRKHex != orig.IRKHex {
+		t.Fatalf("vault round-trip mismatch: %+v", opened)
+	}
+
+	repo, err := store.NewFileRepository(filepath.Join(t.TempDir(), "hub"))
+	if err != nil {
+		t.Fatalf("NewFileRepository: %v", err)
+	}
+	defer repo.Close()
+	reg := registry.NewMemoryRegistry(repo)
+	disp := newFakeAPDispatcher()
+	mgr := roaming.NewManager(roaming.Options{
+		Registry:     reg,
+		Repo:         repo,
+		APDispatcher: disp,
+		Vault:        vault,
+	})
+
+	_ = reg.RegisterAgent(ctx, domain.AgentNode{
+		NodeID: "ap-study",
+		Name:   "Study-AP",
+		OSType: domain.OSLinux,
+		BTAdapter: &domain.BTAdapterCapability{
+			Available:        true,
+			ControllerIndex:  0,
+			NativeBDAddr:     "00:1A:7D:DA:71:11",
+			ActiveBDAddr:     "00:1A:7D:DA:71:11",
+			ActiveAddrType:   "public",
+			CanSetStaticAddr: true,
+			CanSetPublicAddr: true,
+		},
+	})
+	_ = reg.RegisterAgent(ctx, domain.AgentNode{
+		NodeID: "pc-win",
+		Name:   "PC-WIN",
+		OSType: domain.OSWindows,
+		BTAdapter: &domain.BTAdapterCapability{
+			Available:        true,
+			NativeBDAddr:     "AA:BB:CC:11:22:33",
+			ActiveBDAddr:     "AA:BB:CC:11:22:33",
+			ActiveAddrType:   "public",
+			CanSetStaticAddr: false,
+			CanSetPublicAddr: false,
+		},
+	})
+
+	if _, err := mgr.ApplyIdentityToNode(ctx, "ap-study", roaming.IdentityCommandRequest{
+		Addr:     "12:34:56:78:9A:BC",
+		AddrType: "random",
+	}); err == nil {
+		t.Fatalf("expected invalid Static Random MAC to be rejected")
+	}
+
+	clusterRes, err := mgr.ApplyClusterIdentity(ctx, nil, "C2:4A:7E:91:3B:05", "random")
+	if err != nil {
+		t.Fatalf("ApplyClusterIdentity: %v", err)
+	}
+	if len(clusterRes.Dispatched) != 1 || clusterRes.Dispatched[0] != "ap-study" {
+		t.Fatalf("expected only ap-study dispatched, got %+v", clusterRes)
+	}
+	if _, skipped := clusterRes.Skipped["pc-win"]; !skipped {
+		t.Fatalf("expected pc-win skipped, got %+v", clusterRes.Skipped)
+	}
+
+	mgr.HandleIdentityResult(ctx, "ap-study", controlwire.APIdentityResultPayload{
+		OK:         true,
+		TargetAddr: "C2:4A:7E:91:3B:05",
+		AddrType:   "random",
+		Adapter: domain.BTAdapterCapability{
+			Available:        true,
+			NativeBDAddr:     "00:1A:7D:DA:71:11",
+			ActiveBDAddr:     "C2:4A:7E:91:3B:05",
+			ActiveAddrType:   "random",
+			CanSetStaticAddr: true,
+			CanSetPublicAddr: true,
+		},
+	})
+	apNode, _ := reg.GetNode("ap-study")
+	if apNode.BTAdapter == nil || apNode.BTAdapter.ActiveBDAddr != "C2:4A:7E:91:3B:05" || apNode.BTAdapter.LastIdentityStatus != "OK" {
+		t.Fatalf("expected ap-study adapter updated to OK C2:4A:7E:91:3B:05, got %+v", apNode.BTAdapter)
+	}
+
+	if _, err := mgr.ApplyIdentityToNode(ctx, "ap-study", roaming.IdentityCommandRequest{
+		Addr:     "AA:BB:CC:11:22:33",
+		AddrType: "public",
+	}); err != nil {
+		t.Fatalf("ApplyIdentityToNode public: %v", err)
+	}
+	if len(disp.idCmds["ap-study"]) != 2 || disp.idCmds["ap-study"][1].AddrType != "public" {
+		t.Fatalf("expected second command to be public addr, got %+v", disp.idCmds["ap-study"])
+	}
+}
+
+func TestM32_BLE_BiddingStateMachine_WinnerAndFallback(t *testing.T) {
+	ctx := context.Background()
+	repo, _ := store.NewFileRepository(filepath.Join(t.TempDir(), "hub"))
+	defer repo.Close()
+	reg := registry.NewMemoryRegistry(repo)
+	disp := newFakeAPDispatcher()
+	mgr := roaming.NewManager(roaming.Options{
+		Registry:     reg,
+		Repo:         repo,
+		APDispatcher: disp,
+	})
+
+	cfg := mgr.GetConfig()
+	cfg.BLEPolicy.RSSIDropThresholdDBm = -75
+	cfg.BLEPolicy.DropHoldSeconds = 1
+	cfg.BLEPolicy.BidWindowMS = 80
+	cfg.BLEPolicy.RoamCooldownSeconds = 1
+	_, _ = mgr.UpdateConfig(ctx, cfg)
+
+	for _, id := range []string{"ap-1", "ap-2", "ap-3"} {
+		_ = reg.RegisterAgent(ctx, domain.AgentNode{NodeID: id, Name: id, OSType: domain.OSLinux})
+	}
+	dev, err := mgr.OnboardDevice(ctx, roaming.OnboardRequest{
+		DeviceMAC:      "F4:EE:25:4E:46:6D",
+		Name:           "V99 5.0",
+		Category:       "keyboard",
+		Track:          domain.RoamingTrackBLE,
+		ActiveAPNodeID: "ap-1",
+		APNodeIDs:      []string{"ap-1", "ap-2", "ap-3"},
+		Simulated:      true,
+	})
+	if err != nil {
+		t.Fatalf("OnboardDevice: %v", err)
+	}
+
+	if err := mgr.SaveAndSyncBondingState(ctx, dev.DeviceID, domain.BondingState{
+		LTKHex: "00112233445566778899AABBCCDDEEFF",
+		IRKHex: "FFEEDDCCBBAA99887766554433221100",
+	}); err != nil {
+		t.Fatalf("SaveAndSyncBondingState: %v", err)
+	}
+	if len(disp.bonds["ap-2"]) != 1 || len(disp.bonds["ap-3"]) != 1 {
+		t.Fatalf("expected bonding state fanned out to all APs, got %+v", disp.bonds)
+	}
+
+	t0 := time.Now().UTC()
+	// Feed sustained weak readings so the EMA filter (alpha=0.35) genuinely drops below -75 dBm and holds > 1s.
+	for i := 0; i < 6; i++ {
+		_, _ = mgr.IngestRSSI(ctx, []roaming.RssiObservation{{NodeID: "ap-1", DeviceMAC: dev.DeviceMAC, RssiDBm: -90, Observed: t0.Add(time.Duration(i*500) * time.Millisecond)}})
+	}
+
+	mgr.HandleBidReport(ctx, "ap-2", controlwire.RoamingBidReportPayload{DeviceID: dev.DeviceID, DeviceMAC: dev.DeviceMAC, RssiDBm: -69})
+	mgr.HandleBidReport(ctx, "ap-3", controlwire.RoamingBidReportPayload{DeviceID: dev.DeviceID, DeviceMAC: dev.DeviceMAC, RssiDBm: -51})
+
+	time.Sleep(180 * time.Millisecond)
+	after, _ := mgr.GetDevice(dev.DeviceID)
+	if after.ActiveAPNodeID != "ap-3" {
+		t.Fatalf("expected ap-3 to win BLE bid handover, got %s", after.ActiveAPNodeID)
+	}
+	disp.mu.Lock()
+	if len(disp.actions["ap-1"]) == 0 || disp.actions["ap-1"][0].Action != "DISCONNECT_AND_BLOCK" {
+		disp.mu.Unlock()
+		t.Fatalf("expected DISCONNECT_AND_BLOCK sent to ap-1, got %+v", disp.actions["ap-1"])
+	}
+	if len(disp.actions["ap-3"]) < 2 || disp.actions["ap-3"][len(disp.actions["ap-3"])-1].Action != "CONNECT_DEVICE" {
+		disp.mu.Unlock()
+		t.Fatalf("expected PREHEAT_SCAN + CONNECT_DEVICE sent to winning ap-3, got %+v", disp.actions["ap-3"])
+	}
+	disp.mu.Unlock()
+
+	// Fallback check: wait past cooldown, trigger drop with ZERO bids -> ap-3 stays active and receives UNBLOCK.
+	time.Sleep(1050 * time.Millisecond)
+	t1 := time.Now().UTC()
+	for i := 0; i < 6; i++ {
+		_, _ = mgr.IngestRSSI(ctx, []roaming.RssiObservation{{NodeID: "ap-3", DeviceMAC: dev.DeviceMAC, RssiDBm: -92, Observed: t1.Add(time.Duration(i*500) * time.Millisecond)}})
+	}
+	time.Sleep(180 * time.Millisecond)
+	afterFB, _ := mgr.GetDevice(dev.DeviceID)
+	if afterFB.ActiveAPNodeID != "ap-3" {
+		t.Fatalf("expected ap-3 retained on empty bid fallback, got %s", afterFB.ActiveAPNodeID)
+	}
+	disp.mu.Lock()
+	lastAction := disp.actions["ap-3"][len(disp.actions["ap-3"])-1].Action
+	disp.mu.Unlock()
+	if lastAction != "UNBLOCK" {
+		t.Fatalf("expected UNBLOCK fallback action on ap-3, got %s", lastAction)
+	}
 }
