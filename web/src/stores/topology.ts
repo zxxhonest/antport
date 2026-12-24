@@ -238,6 +238,12 @@ export const useTopologyStore = defineStore('topology', () => {
           node_id: string
           rssi_dbm: number
           filtered_rssi_dbm: number
+          has_rssi?: boolean
+          gatt_rtt_ms?: number
+          gatt_loss_pct?: number
+          gatt_probe_count?: number
+          has_gatt_quality?: boolean
+          gatt_probe_paused?: boolean
           last_seen_at?: string
         }>
         if (!Array.isArray(ticks)) break
@@ -246,9 +252,22 @@ export const useTopologyStore = defineStore('topology', () => {
           if (!dev) continue
           const ap = dev.supported_aps.find((a) => a.node_id === t.node_id)
           if (!ap) continue
-          ap.rssi_dbm = t.rssi_dbm
-          ap.filtered_rssi_dbm = t.filtered_rssi_dbm
-          ap.has_rssi = true
+          if (t.has_rssi ?? !t.has_gatt_quality) {
+            ap.rssi_dbm = t.rssi_dbm
+            ap.filtered_rssi_dbm = t.filtered_rssi_dbm
+            ap.has_rssi = true
+          }
+          if (t.has_gatt_quality) {
+            ap.gatt_rtt_ms = t.gatt_rtt_ms
+            ap.gatt_loss_pct = t.gatt_loss_pct
+            ap.gatt_probe_count = t.gatt_probe_count
+            ap.has_gatt_quality = true
+            ap.gatt_probe_paused = false
+          }
+          if (t.gatt_probe_paused) {
+            ap.has_gatt_quality = false
+            ap.gatt_probe_paused = true
+          }
           if (t.last_seen_at) ap.last_seen_at = t.last_seen_at
         }
         break

@@ -57,6 +57,35 @@ type BLEPolicy struct {
 	BidWindowMS          int                 `json:"bid_window_ms"`
 	BlockCooldownSeconds int                 `json:"block_cooldown_seconds"`
 	RoamCooldownSeconds  int                 `json:"roam_cooldown_seconds"`
+	GattProbeEnabled     *bool               `json:"gatt_probe_enabled,omitempty"`
+	GattProbeIntervalMS  int                 `json:"gatt_probe_interval_ms,omitempty"`
+	GattProbeIdleWindowS *int                `json:"gatt_probe_idle_window_s,omitempty"`
+}
+
+// EffectiveGattProbePolicy returns normalized Windows GATT probe settings
+// (default: enabled, 2500ms interval, 180s active window after last input; 0 = always probe).
+func (p BLEPolicy) EffectiveGattProbePolicy() (enabled bool, intervalMS int, idleWindowS int) {
+	enabled = true
+	if p.GattProbeEnabled != nil {
+		enabled = *p.GattProbeEnabled
+	}
+	intervalMS = p.GattProbeIntervalMS
+	if intervalMS <= 0 {
+		intervalMS = 2500
+	} else if intervalMS < 500 {
+		intervalMS = 500
+	} else if intervalMS > 60000 {
+		intervalMS = 60000
+	}
+	idleWindowS = 180
+	if p.GattProbeIdleWindowS != nil {
+		if *p.GattProbeIdleWindowS < 0 {
+			idleWindowS = 180
+		} else {
+			idleWindowS = *p.GattProbeIdleWindowS
+		}
+	}
+	return enabled, intervalMS, idleWindowS
 }
 
 // ClassicBTPolicy configures Track B (Classic BT multi-pair) sensing and conservative hysteresis.
@@ -79,6 +108,8 @@ type RoamingClusterConfig struct {
 
 // DefaultRoamingClusterConfig builds recommended defaults aligned with bluetooth_roaming_design.md.
 func DefaultRoamingClusterConfig() RoamingClusterConfig {
+	defaultProbeOn := true
+	defaultIdleWindowS := 180
 	return RoamingClusterConfig{
 		BLEPolicy: BLEPolicy{
 			Mode:                 RoamingModeAuto,
@@ -90,6 +121,9 @@ func DefaultRoamingClusterConfig() RoamingClusterConfig {
 			BidWindowMS:          100,
 			BlockCooldownSeconds: 8,
 			RoamCooldownSeconds:  15,
+			GattProbeEnabled:     &defaultProbeOn,
+			GattProbeIntervalMS:  2500,
+			GattProbeIdleWindowS: &defaultIdleWindowS,
 		},
 		ClassicBTPolicy: ClassicBTPolicy{
 			PreferMultipointStandby: true,
@@ -118,6 +152,12 @@ type BTAdapterCapability struct {
 	LEEnabled          bool      `json:"le_enabled"`
 	CanSetStaticAddr   bool      `json:"can_set_static_addr"`
 	CanSetPublicAddr   bool      `json:"can_set_public_addr"`
+	PublicAddrMethod   string    `json:"public_addr_method,omitempty"` // "native" | "vhci_proxy"
+	ProxyAvailable     bool      `json:"proxy_available,omitempty"`
+	ProxyActive        bool      `json:"proxy_active,omitempty"`
+	PhysicalIndex      uint16    `json:"physical_index,omitempty"`
+	VirtualIndex       uint16    `json:"virtual_index,omitempty"`
+	VendorOpcode       string    `json:"vendor_opcode,omitempty"`
 	SupportedSettings  uint32    `json:"supported_settings,omitempty"`
 	CurrentSettings    uint32    `json:"current_settings,omitempty"`
 	SupportedOptions   uint32    `json:"supported_options,omitempty"`
@@ -234,12 +274,18 @@ func RoamingDeviceIDForMAC(mac string) string {
 type RoamingAPState struct {
 	NodeID          string        `json:"node_id"`
 	NodeName        string        `json:"node_name"`
+	OSType          OSType        `json:"os_type,omitempty"`
 	LocationTag     string        `json:"location_tag,omitempty"`
 	Role            RoamingAPRole `json:"role"`
 	Online          bool          `json:"online"`
 	RssiDBm         int32         `json:"rssi_dbm,omitempty"`
 	FilteredRssiDBm int32         `json:"filtered_rssi_dbm,omitempty"`
 	HasRSSI         bool          `json:"has_rssi,omitempty"`
+	GattRTTMS       float64       `json:"gatt_rtt_ms,omitempty"`
+	GattLossPct     float64       `json:"gatt_loss_pct,omitempty"`
+	GattProbeCount  int           `json:"gatt_probe_count,omitempty"`
+	HasGattQuality  bool          `json:"has_gatt_quality,omitempty"`
+	GattProbePaused bool          `json:"gatt_probe_paused,omitempty"`
 	KeySynced       bool          `json:"key_synced"`
 	Paired          bool          `json:"paired"`
 	EndpointID      string        `json:"endpoint_id,omitempty"`
@@ -290,7 +336,11 @@ type RoamingDevice struct {
 	SupportedAPs     []RoamingAPState         `json:"supported_aps"`
 	ConsumerBindings []RoamingConsumerBinding `json:"consumer_bindings"`
 	Capabilities     RoamingCapabilities      `json:"capabilities"`
-	BLEBondingState  *BLEBondingStateRef      `json:"ble_bonding_state,omitempty"`
+	BLEBondingState   *BLEBondingStateRef      `json:"ble_bonding_state,omitempty"`
+	BondingSyncStatus string                   `json:"bonding_sync_status,omitempty"` // "" | "SYNCING" | "SYNCED" | "PARTIAL" | "FAILED"
+	BondingSyncError  string                   `json:"bonding_sync_error,omitempty"`
+	PendingAPNodeID   string                   `json:"pending_ap_node_id,omitempty"`
+	HandoverHint     string                   `json:"handover_hint,omitempty"`
 	Simulated        bool                     `json:"simulated,omitempty"`
 	LastHandoverAt   *time.Time               `json:"last_handover_at,omitempty"`
 	UpdatedAt        time.Time                `json:"updated_at"`

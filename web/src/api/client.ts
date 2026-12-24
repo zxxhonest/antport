@@ -100,5 +100,33 @@ export const antportApi = {
   generateStaticAddr: () =>
     request<{ addr: string; addr_type: 'random' }>('/roaming/cluster/generate-static-addr', {
       method: 'POST'
-    })
+    }),
+  autoSyncRoamingBonding: (deviceId: string) =>
+    request<{ status: string; device_id: string }>(
+      `/roaming/devices/${encodeURIComponent(deviceId)}/auto-sync-bonding`,
+      { method: 'POST' }
+    ),
+  pushCachedRoamingBonding: (deviceId: string) =>
+    request<{ status: string; device_id: string }>(
+      `/roaming/devices/${encodeURIComponent(deviceId)}/push-cached-bonding`,
+      { method: 'POST' }
+    ),
+  syncRoamingBonding: (
+    deviceId: string,
+    state: {
+      device_mac: string
+      cluster_mac?: string
+      address_type: 'random' | 'public'
+      ltk_hex: string
+      ediv?: number
+      erand?: number
+      key_size?: number
+      authenticated?: boolean
+      irk_hex?: string
+    }
+  ) =>
+    request<{ status: string; device_id: string }>(
+      `/roaming/devices/${encodeURIComponent(deviceId)}/bonding`,
+      { method: 'POST', body: JSON.stringify(state) }
+    )
 }

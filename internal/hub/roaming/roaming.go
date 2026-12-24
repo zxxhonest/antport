@@ -9,12 +9,18 @@ import (
 	"antport/internal/hub/registry"
 )
 
-// RssiObservation captures a signal reading from a Bluetooth AP ant-agent.
+// RssiObservation captures a signal reading (RSSI or Windows GATT latency/loss probe) from a Bluetooth AP ant-agent.
 type RssiObservation struct {
-	NodeID    string    `json:"node_id"`
-	DeviceMAC string    `json:"device_mac"`
-	RssiDBm   int32     `json:"rssi_dbm"`
-	Observed  time.Time `json:"observed,omitempty"`
+	NodeID         string    `json:"node_id"`
+	DeviceMAC      string    `json:"device_mac"`
+	RssiDBm        int32     `json:"rssi_dbm,omitempty"`
+	HasRSSI        bool      `json:"has_rssi,omitempty"`
+	GattRTTMS      float64   `json:"gatt_rtt_ms,omitempty"`
+	GattLossPct    float64   `json:"gatt_loss_pct,omitempty"`
+	GattProbeCount  int       `json:"gatt_probe_count,omitempty"`
+	HasGattQuality  bool      `json:"has_gatt_quality,omitempty"`
+	GattProbePaused bool      `json:"gatt_probe_paused,omitempty"`
+	Observed        time.Time `json:"observed,omitempty"`
 }
 
 // HandoverDecision represents a filtered, hysteresis-checked AP switch decision.
@@ -67,6 +73,7 @@ type ClusterIdentityResult struct {
 type APDispatcher interface {
 	SendIdentityCommand(ctx context.Context, nodeID string, cmd controlwire.ClusterIdentitySetPayload) error
 	SendBondingSync(ctx context.Context, nodeID string, payload controlwire.BondingStatePayload) error
+	SendBondingRequest(ctx context.Context, nodeID string, req controlwire.BondingStateRequestPayload) error
 	SendAPAction(ctx context.Context, nodeID string, action controlwire.RoamingAPActionPayload) error
 }
 
@@ -98,8 +105,11 @@ type Orchestrator interface {
 	ApplyClusterIdentity(ctx context.Context, nodeIDs []string, addr, addrType string) (ClusterIdentityResult, error)
 	HandleIdentityResult(ctx context.Context, nodeID string, res controlwire.APIdentityResultPayload)
 
-	// M3.2 Track A: encrypted bonding state sync & 5-step BLE bidding state machine.
+	// M3.2 Track A: encrypted bonding state sync, auto-pull & 5-step BLE bidding state machine.
 	SaveAndSyncBondingState(ctx context.Context, deviceID string, st domain.BondingState) error
+	RequestAutoSyncBonding(ctx context.Context, deviceID string) error
+	PushCachedBonding(ctx context.Context, deviceID string) error
+	HandleBondingUpload(ctx context.Context, nodeID string, payload controlwire.BondingStatePayload)
 	HandleBidReport(ctx context.Context, nodeID string, rep controlwire.RoamingBidReportPayload)
 
 	HandleRouteEvent(ctx context.Context, eventType string, rt domain.Route)

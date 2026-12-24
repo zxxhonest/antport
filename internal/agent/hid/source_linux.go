@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,8 +50,12 @@ type linuxInputEvent struct {
 
 type linuxEvdevSource struct {
 	mu            sync.Mutex
+	ctx           context.Context
+	out           chan<- protocol.HIDEvent
+	wg            sync.WaitGroup
 	files         []*os.File
 	filesByPath   map[string]*os.File
+	activePaths   map[string]bool
 	grabbed       atomic.Bool
 	suppressLocal atomic.Bool
 	mapper        *keymap.TableMapper
@@ -83,6 +88,7 @@ func (s *linuxEvdevSource) SetCaptureMode(active bool, suppressLocal bool) error
 	s.suppressLocal.Store(active && suppressLocal)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.activePaths = nil
 	val := uintptr(0)
 	if active && suppressLocal {
 		val = 1
@@ -97,14 +103,34 @@ func (s *linuxEvdevSource) SetCaptureMode(active bool, suppressLocal bool) error
 	return firstErr
 }
 
-// SetDeviceGrab selectively sets EVIOCGRAB on a single /dev/input/eventX device path.
+// SetDeviceGrab selectively opens (if hot-plugged after startup) and sets EVIOCGRAB
+// on a single /dev/input/eventX device path so roaming Bluetooth keyboards work seamlessly.
 func (s *linuxEvdevSource) SetDeviceGrab(devicePath string, active bool, suppressLocal bool) error {
-	s.grabbed.Store(active)
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	f, ok := s.filesByPath[devicePath]
-	s.mu.Unlock()
+	if !ok && active && devicePath != "" && !s.closed.Load() {
+		opened, err := s.openAndWatchLocked(devicePath)
+		if err != nil {
+			return fmt.Errorf("hid(linux): open hot-plugged %s: %w", devicePath, err)
+		}
+		f = opened
+		ok = true
+	}
 	if !ok {
-		return s.SetCaptureMode(active, suppressLocal)
+		return fmt.Errorf("hid(linux): input device %s not present", devicePath)
+	}
+	if active {
+		s.grabbed.Store(true)
+		if s.activePaths == nil {
+			s.activePaths = make(map[string]bool)
+		}
+		s.activePaths[devicePath] = true
+	} else if s.activePaths != nil {
+		delete(s.activePaths, devicePath)
+		if len(s.activePaths) == 0 {
+			s.grabbed.Store(false)
+		}
 	}
 	val := uintptr(0)
 	if active && suppressLocal {
@@ -114,7 +140,30 @@ func (s *linuxEvdevSource) SetDeviceGrab(devicePath string, active bool, suppres
 	if errno != 0 {
 		return errno
 	}
+	slog.Info("linux evdev device grab updated", "path", devicePath, "active", active, "suppress_local", suppressLocal)
 	return nil
+}
+
+func (s *linuxEvdevSource) openAndWatchLocked(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	if isVirtualOrNonHIDDevice(f.Fd()) {
+		_ = f.Close()
+		return nil, fmt.Errorf("device %s is virtual/non-HID", path)
+	}
+	s.files = append(s.files, f)
+	s.filesByPath[path] = f
+	if s.ctx != nil && s.out != nil {
+		s.wg.Add(1)
+		go func(devPath string, dev *os.File) {
+			defer s.wg.Done()
+			s.readDeviceLoop(s.ctx, devPath, dev, s.out)
+		}(path, f)
+		slog.Info("linux evdev opened hot-plugged input device", "path", path)
+	}
+	return f, nil
 }
 
 func (s *linuxEvdevSource) Events(ctx context.Context, out chan<- protocol.HIDEvent) error {
@@ -127,6 +176,8 @@ func (s *linuxEvdevSource) Events(ctx context.Context, out chan<- protocol.HIDEv
 	}
 
 	s.mu.Lock()
+	s.ctx = ctx
+	s.out = out
 	for _, path := range matches {
 		f, err := os.OpenFile(path, os.O_RDONLY, 0)
 		if err != nil {
@@ -142,29 +193,50 @@ func (s *linuxEvdevSource) Events(ctx context.Context, out chan<- protocol.HIDEv
 		if s.grabbed.Load() && s.suppressLocal.Load() {
 			_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), ioctlEVIOCGRAB, 1)
 		}
+		s.wg.Add(1)
+		go func(devPath string, dev *os.File) {
+			defer s.wg.Done()
+			s.readDeviceLoop(ctx, devPath, dev, out)
+		}(path, f)
 	}
-	files := append([]*os.File(nil), s.files...)
+	openedCount := len(s.files)
 	s.mu.Unlock()
 
-	if len(files) == 0 {
+	if openedCount == 0 {
 		return errors.New("hid(linux): unable to open any /dev/input/event* (check input group permission)")
 	}
 
-	var wg sync.WaitGroup
-	for _, f := range files {
-		wg.Add(1)
-		go func(dev *os.File) {
-			defer wg.Done()
-			s.readDeviceLoop(ctx, dev, out)
-		}(f)
-	}
 	<-ctx.Done()
 	_ = s.Close()
-	wg.Wait()
+	s.wg.Wait()
 	return ctx.Err()
 }
 
-func (s *linuxEvdevSource) readDeviceLoop(ctx context.Context, f *os.File, out chan<- protocol.HIDEvent) {
+func (s *linuxEvdevSource) isPathAllowed(path string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.activePaths) == 0 {
+		return true
+	}
+	return s.activePaths[path]
+}
+
+func (s *linuxEvdevSource) readDeviceLoop(ctx context.Context, path string, f *os.File, out chan<- protocol.HIDEvent) {
+	defer func() {
+		s.mu.Lock()
+		if s.filesByPath[path] == f {
+			delete(s.filesByPath, path)
+			for i, cur := range s.files {
+				if cur == f {
+					s.files = append(s.files[:i], s.files[i+1:]...)
+					break
+				}
+			}
+			_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), ioctlEVIOCGRAB, 0)
+			_ = f.Close()
+		}
+		s.mu.Unlock()
+	}()
 	evSize := int(unsafe.Sizeof(linuxInputEvent{}))
 	buf := make([]byte, evSize)
 	for {
@@ -174,7 +246,7 @@ func (s *linuxEvdevSource) readDeviceLoop(ctx context.Context, f *os.File, out c
 		if _, err := io.ReadFull(f, buf); err != nil {
 			return
 		}
-		if !s.grabbed.Load() {
+		if !s.grabbed.Load() || !s.isPathAllowed(path) {
 			continue
 		}
 		evType := binary.LittleEndian.Uint16(buf[16:18])
@@ -234,6 +306,8 @@ func (s *linuxEvdevSource) Close() error {
 	s.mu.Lock()
 	files := s.files
 	s.files = nil
+	s.filesByPath = make(map[string]*os.File)
+	s.activePaths = nil
 	s.mu.Unlock()
 	for _, f := range files {
 		_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), ioctlEVIOCGRAB, 0)

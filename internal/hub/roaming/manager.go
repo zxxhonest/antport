@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"antport/internal/controlwire"
 	"antport/internal/hub/domain"
 	"antport/internal/hub/registry"
 	"antport/internal/hub/router"
@@ -36,8 +37,9 @@ type manager struct {
 
 	cfg          domain.RoamingClusterConfig
 	devices      map[string]domain.RoamingDevice
-	localEpochs  map[string]uint16
-	lastRSSIEmit time.Time
+	localEpochs      map[string]uint16
+	handoverInFlight map[string]string
+	lastRSSIEmit     time.Time
 
 	apDisp APDispatcher
 	vault  *BondingVault
@@ -76,9 +78,10 @@ func NewManager(opts Options) Orchestrator {
 		onNodeRefresh: opts.OnNodeRefresh,
 		logger:        logger,
 		cfg:           domain.DefaultRoamingClusterConfig(),
-		devices:       make(map[string]domain.RoamingDevice),
-		localEpochs:   make(map[string]uint16),
-		bleFSM:        make(map[string]*bleDeviceFSM),
+		devices:          make(map[string]domain.RoamingDevice),
+		localEpochs:      make(map[string]uint16),
+		handoverInFlight: make(map[string]string),
+		bleFSM:           make(map[string]*bleDeviceFSM),
 	}
 
 	if m.repo != nil {
@@ -129,6 +132,17 @@ func (m *manager) UpdateConfig(ctx context.Context, cfg domain.RoamingClusterCon
 		}
 	}
 	m.emit("roaming.config.updated", norm)
+	type gattConfigBroadcaster interface {
+		BroadcastGattProbeConfig(ctx context.Context, cfg controlwire.GattProbeConfigPayload)
+	}
+	if b, ok := m.apDisp.(gattConfigBroadcaster); ok {
+		en, iv, idle := norm.BLEPolicy.EffectiveGattProbePolicy()
+		b.BroadcastGattProbeConfig(ctx, controlwire.GattProbeConfigPayload{
+			Enabled:     en,
+			IntervalMS:  iv,
+			IdleWindowS: idle,
+		})
+	}
 	return cloneConfig(norm), nil
 }
 
@@ -304,6 +318,19 @@ func (m *manager) OnboardDevice(ctx context.Context, req OnboardRequest) (domain
 		simulated = false
 	}
 
+	// Check whether the hub vault already holds a synced BLE bonding key for this MAC
+	// (e.g., device was previously synced, removed from the pool, and re-added).
+	var cachedBonding domain.BondingState
+	hasCachedBonding := false
+	if track == domain.RoamingTrackBLE && m.repo != nil && m.vault != nil {
+		if blob, err := m.repo.GetRoamingBondingState(ctx, deviceID); err == nil && len(blob) > 0 {
+			if st, oerr := m.vault.Open(blob); oerr == nil && (st.LTKHex != "" || st.IRKHex != "") {
+				cachedBonding = st
+				hasCachedBonding = true
+			}
+		}
+	}
+
 	m.mu.Lock()
 	existing, existed := m.devices[deviceID]
 	existingAPs := make(map[string]domain.RoamingAPState)
@@ -337,6 +364,7 @@ func (m *manager) OnboardDevice(ctx context.Context, req OnboardRequest) (domain
 		}
 		if hasNode {
 			ap.NodeName = node.Name
+			ap.OSType = node.OSType
 			ap.LocationTag = node.LocationTag
 			ap.Online = node.Status == domain.NodeOnline
 		}
@@ -346,9 +374,11 @@ func (m *manager) OnboardDevice(ctx context.Context, req OnboardRequest) (domain
 			t := now
 			ap.LastSeenAt = &t
 		}
-		if track == domain.RoamingTrackBLE && simulated {
+		if track == domain.RoamingTrackBLE && (simulated || hasCachedBonding) {
 			ap.KeySynced = true
-			ap.Paired = true
+			if simulated {
+				ap.Paired = true
+			}
 		} else if simulated {
 			ap.Paired = true
 		}
@@ -408,19 +438,26 @@ func (m *manager) OnboardDevice(ctx context.Context, req OnboardRequest) (domain
 		dev.LastHandoverAt = existing.LastHandoverAt
 	}
 	if track == domain.RoamingTrackBLE {
-		addrType := m.cfg.BLEPolicy.AddrType
-		if addrType == "" {
-			addrType = "random"
-		}
+		// Do NOT copy m.cfg.BLEPolicy.AddrType (the AP cluster's address type) into the peripheral's
+		// bonding state; preserve an already-learned peripheral address type or leave empty until synced/discovered.
+		addrType := ""
 		cacheVer := 1
 		if existed && existing.BLEBondingState != nil {
+			addrType = existing.BLEBondingState.AddrType
 			cacheVer = existing.BLEBondingState.GATTCacheVersion
+		}
+		if addrType == "" && hasCachedBonding && cachedBonding.AddressType != "" {
+			addrType = cachedBonding.AddressType
 		}
 		dev.BLEBondingState = &domain.BLEBondingStateRef{
 			AddrType:         addrType,
 			LTKEncryptedRef:  fmt.Sprintf("vault://keys/%s/ltk", deviceID),
 			IRKEncryptedRef:  fmt.Sprintf("vault://keys/%s/irk", deviceID),
 			GATTCacheVersion: cacheVer,
+		}
+		if hasCachedBonding {
+			dev.BondingSyncStatus = computeBondingSyncStatus(supportedAPs)
+			dev.BondingSyncError = ""
 		}
 	}
 
@@ -435,6 +472,14 @@ func (m *manager) OnboardDevice(ctx context.Context, req OnboardRequest) (domain
 	m.emit("roaming.device.updated", dev)
 	for _, nid := range affectedNodeIDs {
 		m.notifyNodeRefresh(nid)
+	}
+	// Automatically pull pairing info from whichever AP currently holds this device
+	// and fan it out to all other APs — skip when the vault already holds a synced key.
+	if !dev.Simulated && dev.RoamingTrack == domain.RoamingTrackBLE && m.apDisp != nil && !hasCachedBonding {
+		did := dev.DeviceID
+		go func() {
+			_ = m.RequestAutoSyncBonding(context.Background(), did)
+		}()
 	}
 	return dev, nil
 }
@@ -697,15 +742,22 @@ func (m *manager) HandoverDevice(ctx context.Context, deviceID string, targetAPN
 	if dev.ActiveAPNodeID == targetAPNodeID {
 		return dev, nil
 	}
-	if !dev.Simulated && (!targetAP.Online || targetAP.EndpointID == "") {
-		return domain.RoamingDevice{}, fmt.Errorf("%w: ap=%s", ErrHandoverNotReady, targetAPNodeID)
+	if !targetAP.Online && !dev.Simulated {
+		return domain.RoamingDevice{}, fmt.Errorf("%w: 目标 AP (%s) 当前离线", ErrHandoverNotReady, targetAP.NodeName)
+	}
+
+	// Real device handover when target AP does NOT yet hold the physical link:
+	// initiate Track A RF handover commands (PREHEAT_SCAN + CONNECT_DEVICE on target AP,
+	// DISCONNECT_AND_BLOCK on old AP) and transition device to HANDING_OVER until the new AP connects.
+	if !dev.Simulated && targetAP.EndpointID == "" {
+		return m.initiateRealHandover(ctx, dev, targetAP, reason)
 	}
 
 	fromAPID := dev.ActiveAPNodeID
 	m.emit("roaming.handover.started", map[string]any{
-		"device_id":      dev.DeviceID,
-		"device_mac":     dev.DeviceMAC,
-		"device_name":    dev.Name,
+		"device_id":       dev.DeviceID,
+		"device_mac":      dev.DeviceMAC,
+		"device_name":     dev.Name,
 		"from_ap_node_id": fromAPID,
 		"to_ap_node_id":   targetAPNodeID,
 		"reason":          reason,
@@ -778,6 +830,8 @@ func (m *manager) HandoverDevice(ctx context.Context, deviceID string, targetAPN
 		return domain.RoamingDevice{}, ErrDeviceNotFound
 	}
 	cur.ActiveAPNodeID = targetAPNodeID
+	cur.PendingAPNodeID = ""
+	cur.HandoverHint = ""
 	cur.ConsumerBindings = newBindings
 	cur.State = domain.RoamingStateConnected
 	cur.LastHandoverAt = &now
@@ -789,12 +843,19 @@ func (m *manager) HandoverDevice(ctx context.Context, deviceID string, targetAPN
 			if cur.StandbyAPNodeID == targetAPNodeID {
 				cur.StandbyAPNodeID = fromAPID
 			}
-		} else if !ap.Online && !cur.Simulated {
-			ap.Role = domain.RoamingAPOffline
-		} else if cur.RoamingTrack == domain.RoamingTrackClassic && cur.Capabilities.Multipoint && ap.NodeID == cur.StandbyAPNodeID {
-			ap.Role = domain.RoamingAPStandby
 		} else {
-			ap.Role = domain.RoamingAPReady
+			ap.HasGattQuality = false
+			ap.GattProbePaused = false
+			ap.GattRTTMS = 0
+			ap.GattLossPct = 0
+			ap.GattProbeCount = 0
+			if !ap.Online && !cur.Simulated {
+				ap.Role = domain.RoamingAPOffline
+			} else if cur.RoamingTrack == domain.RoamingTrackClassic && cur.Capabilities.Multipoint && ap.NodeID == cur.StandbyAPNodeID {
+				ap.Role = domain.RoamingAPStandby
+			} else {
+				ap.Role = domain.RoamingAPReady
+			}
 		}
 	}
 	m.devices[deviceID] = cur.Clone()
@@ -827,6 +888,7 @@ func (m *manager) RemoveDevice(ctx context.Context, deviceID string) error {
 	}
 	delete(m.devices, deviceID)
 	delete(m.localEpochs, deviceID)
+	delete(m.handoverInFlight, deviceID)
 	m.mu.Unlock()
 
 	// Release any active remote routes owned by this roaming device.
@@ -939,9 +1001,10 @@ func (m *manager) HandleNodeEvent(ctx context.Context, evt registry.TopologyEven
 			}
 		} else {
 			online := node.Status == domain.NodeOnline
-			if ap.Online != online || ap.NodeName != node.Name || ap.LocationTag != node.LocationTag {
+			if ap.Online != online || ap.NodeName != node.Name || ap.LocationTag != node.LocationTag || ap.OSType != node.OSType {
 				ap.Online = online
 				ap.NodeName = node.Name
+				ap.OSType = node.OSType
 				ap.LocationTag = node.LocationTag
 				if !dev.Simulated {
 					if !online {
@@ -968,8 +1031,30 @@ func (m *manager) HandleNodeEvent(ctx context.Context, evt registry.TopologyEven
 					dev.State = domain.RoamingStateConnected
 					updated = true
 				}
+				// If a pending handover target AP just reported this physical peripheral connected,
+				// schedule finalization outside the lock (deduplicated so two events never create duplicate routes).
+				if dev.PendingAPNodeID == ap.NodeID && mp.Connected && online && m.handoverInFlight[dev.DeviceID] != ap.NodeID {
+					pendID := dev.DeviceID
+					pendAP := ap.NodeID
+					m.handoverInFlight[pendID] = pendAP
+					go func() {
+						defer func() {
+							m.mu.Lock()
+							if m.handoverInFlight[pendID] == pendAP {
+								delete(m.handoverInFlight, pendID)
+							}
+							m.mu.Unlock()
+						}()
+						_, _ = m.HandoverDevice(context.Background(), pendID, pendAP, "target_ap_connected")
+					}()
+				}
 			} else if !dev.Simulated && ap.EndpointID != "" {
 				ap.EndpointID = ""
+				ap.HasGattQuality = false
+				ap.GattProbePaused = false
+				ap.GattRTTMS = 0
+				ap.GattLossPct = 0
+				ap.GattProbeCount = 0
 				updated = true
 			}
 		}
@@ -977,6 +1062,12 @@ func (m *manager) HandleNodeEvent(ctx context.Context, evt registry.TopologyEven
 			dev.UpdatedAt = time.Now().UTC()
 			m.devices[id] = dev.Clone()
 			changed = append(changed, dev.Clone())
+		}
+		// Automatically push cached pairing info when an unsynced AP comes back online.
+		if !dev.Simulated && dev.RoamingTrack == domain.RoamingTrackBLE && ap.Online && !ap.KeySynced {
+			did := dev.DeviceID
+			nid := ap.NodeID
+			go m.pushCachedBondingToAP(context.Background(), did, nid)
 		}
 	}
 	m.mu.Unlock()
@@ -1041,14 +1132,28 @@ func (m *manager) IngestRSSI(ctx context.Context, batch []RssiObservation) ([]Ha
 		if ap == nil {
 			continue
 		}
-		ap.RssiDBm = obs.RssiDBm
-		if !ap.HasRSSI {
-			ap.FilteredRssiDBm = obs.RssiDBm
-			ap.HasRSSI = true
-		} else {
-			// Exponential moving average smoothing (alpha = 0.35).
-			filtered := 0.35*float64(obs.RssiDBm) + 0.65*float64(ap.FilteredRssiDBm)
-			ap.FilteredRssiDBm = int32(filtered)
+		if obs.HasGattQuality {
+			ap.GattRTTMS = obs.GattRTTMS
+			ap.GattLossPct = obs.GattLossPct
+			ap.GattProbeCount = obs.GattProbeCount
+			ap.GattProbePaused = obs.GattProbePaused
+			ap.HasGattQuality = !obs.GattProbePaused
+		}
+		if obs.GattProbePaused {
+			ap.GattProbePaused = true
+			ap.HasGattQuality = false
+		}
+		updateRSSI := obs.HasRSSI || !obs.HasGattQuality
+		if updateRSSI {
+			ap.RssiDBm = obs.RssiDBm
+			if !ap.HasRSSI {
+				ap.FilteredRssiDBm = obs.RssiDBm
+				ap.HasRSSI = true
+			} else {
+				// Exponential moving average smoothing (alpha = 0.35).
+				filtered := 0.35*float64(obs.RssiDBm) + 0.65*float64(ap.FilteredRssiDBm)
+				ap.FilteredRssiDBm = int32(filtered)
+			}
 		}
 		ts := obs.Observed
 		if ts.IsZero() {
@@ -1064,6 +1169,12 @@ func (m *manager) IngestRSSI(ctx context.Context, batch []RssiObservation) ([]Ha
 			"node_id":           obs.NodeID,
 			"rssi_dbm":          ap.RssiDBm,
 			"filtered_rssi_dbm": ap.FilteredRssiDBm,
+			"has_rssi":          ap.HasRSSI,
+			"gatt_rtt_ms":       ap.GattRTTMS,
+			"gatt_loss_pct":     ap.GattLossPct,
+			"gatt_probe_count":  ap.GattProbeCount,
+			"has_gatt_quality":  ap.HasGattQuality,
+			"gatt_probe_paused": ap.GattProbePaused,
 			"last_seen_at":      ts.Format(time.RFC3339Nano),
 		})
 	}
@@ -1149,6 +1260,7 @@ func (m *manager) refreshDeviceAPOnlineLocked(dev *domain.RoamingDevice) {
 			continue
 		}
 		ap.NodeName = n.Name
+		ap.OSType = n.OSType
 		ap.LocationTag = n.LocationTag
 		ap.Online = n.Status == domain.NodeOnline
 		if !ap.Online && !dev.Simulated {
@@ -1252,22 +1364,117 @@ func isValidMAC(mac string) bool {
 	return true
 }
 
+func (m *manager) initiateRealHandover(ctx context.Context, dev domain.RoamingDevice, targetAP *domain.RoamingAPState, reason string) (domain.RoamingDevice, error) {
+	m.mu.RLock()
+	disp := m.apDisp
+	blockSec := m.cfg.BLEPolicy.BlockCooldownSeconds
+	m.mu.RUnlock()
+	if blockSec <= 0 {
+		blockSec = 8
+	}
+
+	fromAPID := dev.ActiveAPNodeID
+	fromAP := findAP(dev.SupportedAPs, fromAPID)
+	addrType := inferPeripheralAddrType(dev)
+
+	var hints []string
+	if disp != nil {
+		// 1. Register AutoConn on target AP FIRST — do NOT send PREHEAT_SCAN (active StartDiscovery)
+		// during direct manual handover because Linux pauses background AutoConn while discovery is active,
+		// causing the target AP to miss the peripheral's reconnect burst during the old AP's cooldown window.
+		if err := disp.SendAPAction(ctx, targetAP.NodeID, controlwire.RoamingAPActionPayload{
+			Action:          "CONNECT_DEVICE",
+			DeviceID:        dev.DeviceID,
+			DeviceMAC:       dev.DeviceMAC,
+			AddrType:        addrType,
+			ConnIntervalMin: 6,
+			ConnIntervalMax: 12,
+		}); err != nil {
+			hints = append(hints, fmt.Sprintf("下发接管指令至 %s 失败: %v", targetAP.NodeName, err))
+		}
+		// 2. Ask previous AP to disconnect & temporarily block so the peripheral connects to target AP.
+		// On Windows, ant-agent disables non-HID GATT services and removes the HID-over-GATT subtree,
+		// then re-enables and re-scans automatically after blockSec (preserving the pairing record).
+		if fromAP != nil && fromAP.Online {
+			if err := disp.SendAPAction(ctx, fromAP.NodeID, controlwire.RoamingAPActionPayload{
+				Action:       "DISCONNECT_AND_BLOCK",
+				DeviceID:     dev.DeviceID,
+				DeviceMAC:    dev.DeviceMAC,
+				AddrType:     addrType,
+				BlockSeconds: blockSec,
+			}); err != nil {
+				hints = append(hints, fmt.Sprintf("旧 AP「%s」断连防回弹指令失败: %v", fromAP.NodeName, err))
+			} else if fromAP.OSType == domain.OSWindows {
+				hints = append(hints, fmt.Sprintf("已向 Windows「%s」下发自动断连（临时禁用 GATT 并卸载 HID 子树，%d 秒后自动恢复扫描，保留配对）", fromAP.NodeName, blockSec))
+			}
+		}
+	} else {
+		hints = append(hints, "控制面 AP 指令通道未就绪")
+	}
+	if !targetAP.KeySynced && dev.RoamingTrack == domain.RoamingTrackBLE {
+		hints = append(hints, fmt.Sprintf("提示：「%s」尚未同步该设备的 BLE 配对密钥（LTK/IRK），请点击下方「配对密钥同步」下发后才能加密接管", targetAP.NodeName))
+	}
+
+	now := time.Now().UTC()
+	m.mu.Lock()
+	cur, ok := m.devices[dev.DeviceID]
+	if !ok {
+		m.mu.Unlock()
+		return domain.RoamingDevice{}, ErrDeviceNotFound
+	}
+	cur.State = domain.RoamingStateHandingOver
+	cur.PendingAPNodeID = targetAP.NodeID
+	cur.HandoverHint = strings.Join(hints, "；")
+	cur.UpdatedAt = now
+	m.devices[dev.DeviceID] = cur.Clone()
+	out := cur.Clone()
+	m.mu.Unlock()
+
+	if m.repo != nil {
+		_ = m.repo.UpsertRoamingDevice(ctx, out)
+	}
+	m.emit("roaming.handover.started", map[string]any{
+		"device_id":       out.DeviceID,
+		"device_mac":      out.DeviceMAC,
+		"device_name":     out.Name,
+		"from_ap_node_id": fromAPID,
+		"to_ap_node_id":   targetAP.NodeID,
+		"reason":          reason,
+	})
+	m.emit("roaming.device.updated", out)
+	return out, nil
+}
+
 func normalizeClusterConfig(cfg domain.RoamingClusterConfig) domain.RoamingClusterConfig {
 	def := domain.DefaultRoamingClusterConfig()
 	if cfg.BLEPolicy.Mode == "" {
 		cfg.BLEPolicy.Mode = domain.RoamingModeAuto
 	}
-	if cfg.BLEPolicy.Mode == domain.RoamingModeAnchorPublic {
+	switch cfg.BLEPolicy.Mode {
+	case domain.RoamingModeAnchorPublic:
 		cfg.BLEPolicy.ResolvedMode = domain.RoamingModeAnchorPublic
 		cfg.BLEPolicy.AddrType = "public"
-	} else {
+	case domain.RoamingModeStaticRandom:
 		cfg.BLEPolicy.ResolvedMode = domain.RoamingModeStaticRandom
 		cfg.BLEPolicy.AddrType = "random"
+	default:
+		// In "auto" mode, honor explicit public address selection (e.g. when paired with a Windows Anchor Node).
+		if strings.EqualFold(cfg.BLEPolicy.AddrType, "public") || cfg.BLEPolicy.ResolvedMode == domain.RoamingModeAnchorPublic {
+			cfg.BLEPolicy.ResolvedMode = domain.RoamingModeAnchorPublic
+			cfg.BLEPolicy.AddrType = "public"
+		} else {
+			cfg.BLEPolicy.ResolvedMode = domain.RoamingModeStaticRandom
+			cfg.BLEPolicy.AddrType = "random"
+		}
+	}
+	if cfg.BLEPolicy.AddrType == "random" {
 		if strings.TrimSpace(cfg.BLEPolicy.ClusterBLEAddr) == "" {
 			cfg.BLEPolicy.ClusterBLEAddr = def.BLEPolicy.ClusterBLEAddr
 		} else {
 			cfg.BLEPolicy.ClusterBLEAddr = domain.NormalizeMAC(cfg.BLEPolicy.ClusterBLEAddr)
 		}
+	} else if strings.TrimSpace(cfg.BLEPolicy.ClusterBLEAddr) != "" {
+		cfg.BLEPolicy.ClusterBLEAddr = domain.NormalizeMAC(cfg.BLEPolicy.ClusterBLEAddr)
 	}
 	if cfg.BLEPolicy.RSSIDropThresholdDBm == 0 {
 		cfg.BLEPolicy.RSSIDropThresholdDBm = def.BLEPolicy.RSSIDropThresholdDBm
@@ -1284,6 +1491,10 @@ func normalizeClusterConfig(cfg domain.RoamingClusterConfig) domain.RoamingClust
 	if cfg.BLEPolicy.RoamCooldownSeconds <= 0 {
 		cfg.BLEPolicy.RoamCooldownSeconds = def.BLEPolicy.RoamCooldownSeconds
 	}
+	en, iv, idle := cfg.BLEPolicy.EffectiveGattProbePolicy()
+	cfg.BLEPolicy.GattProbeEnabled = &en
+	cfg.BLEPolicy.GattProbeIntervalMS = iv
+	cfg.BLEPolicy.GattProbeIdleWindowS = &idle
 	if cfg.ClassicBTPolicy.RSSISafeFloorDBm == 0 {
 		cfg.ClassicBTPolicy.RSSISafeFloorDBm = def.ClassicBTPolicy.RSSISafeFloorDBm
 	}

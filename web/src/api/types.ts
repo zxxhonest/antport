@@ -64,6 +64,12 @@ export interface BTAdapterCapabilityDTO {
   le_enabled: boolean
   can_set_static_addr: boolean
   can_set_public_addr: boolean
+  public_addr_method?: 'native' | 'vhci_proxy'
+  proxy_available?: boolean
+  proxy_active?: boolean
+  physical_index?: number
+  virtual_index?: number
+  vendor_opcode?: string
   supported_settings?: number
   current_settings?: number
   supported_options?: number
@@ -144,6 +150,9 @@ export interface RoamingBLEPolicyDTO {
   bid_window_ms: number
   block_cooldown_seconds: number
   roam_cooldown_seconds: number
+  gatt_probe_enabled?: boolean
+  gatt_probe_interval_ms?: number
+  gatt_probe_idle_window_s?: number
 }
 
 export interface RoamingClassicPolicyDTO {
@@ -165,12 +174,18 @@ export interface RoamingClusterConfigDTO {
 export interface RoamingAPStateDTO {
   node_id: string
   node_name: string
+  os_type?: OSType
   location_tag?: string
   role: RoamingAPRole
   online: boolean
   rssi_dbm?: number
   filtered_rssi_dbm?: number
   has_rssi?: boolean
+  gatt_rtt_ms?: number
+  gatt_loss_pct?: number
+  gatt_probe_count?: number
+  has_gatt_quality?: boolean
+  gatt_probe_paused?: boolean
   key_synced: boolean
   paired: boolean
   endpoint_id?: string
@@ -215,6 +230,10 @@ export interface RoamingDeviceDTO {
   consumer_bindings: RoamingConsumerBindingDTO[]
   capabilities: RoamingCapabilitiesDTO
   ble_bonding_state?: BLEBondingStateRefDTO
+  bonding_sync_status?: '' | 'SYNCING' | 'SYNCED' | 'PARTIAL' | 'FAILED'
+  bonding_sync_error?: string
+  pending_ap_node_id?: string
+  handover_hint?: string
   simulated?: boolean
   last_handover_at?: string
   updated_at: string

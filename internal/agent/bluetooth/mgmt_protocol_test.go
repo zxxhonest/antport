@@ -2,6 +2,7 @@ package bluetooth
 
 import (
 	"encoding/binary"
+	"strings"
 	"testing"
 
 	"antport/internal/hub/domain"
@@ -75,9 +76,21 @@ func TestBlueZInfoAndLoadKeyEncoding(t *testing.T) {
 		IRKHex:        "FFEEDDCCBBAA99887766554433221100",
 	}
 	ini := FormatBlueZInfo(st)
+	if !strings.Contains(ini, "AddressType=static\n") {
+		t.Fatalf("expected AddressType=static in BlueZ info, got:\n%s", ini)
+	}
+	if !strings.Contains(ini, "SupportedTechnologies=LE;") {
+		t.Fatalf("expected SupportedTechnologies=LE; in BlueZ info, got:\n%s", ini)
+	}
+	if fixed := FormatBlueZInfo(domain.BondingState{BlueZInfo: "[General]\nAddressType=random\n"}); !strings.Contains(fixed, "AddressType=static") {
+		t.Fatalf("expected raw AddressType=random normalized to static, got:\n%s", fixed)
+	}
 	parsed, err := ParseBlueZInfo(ini)
 	if err != nil {
 		t.Fatalf("ParseBlueZInfo: %v", err)
+	}
+	if parsed.AddressType != "random" || MgmtAddrTypeFromString("static") != MgmtAddrLERandom {
+		t.Fatalf("expected canonical random & MgmtAddrLERandom, got %+v", parsed)
 	}
 	if parsed.LTKHex != st.LTKHex || parsed.IRKHex != st.IRKHex || parsed.EDIV != 42 || parsed.ERand != 123456789 || !parsed.Authenticated {
 		t.Fatalf("BlueZ round-trip mismatch: %+v", parsed)
@@ -87,17 +100,35 @@ func TestBlueZInfoAndLoadKeyEncoding(t *testing.T) {
 	if err != nil || len(ltkBuf) != 3+36 {
 		t.Fatalf("EncodeLoadLTKParams len=%d err=%v", len(ltkBuf), err)
 	}
-	// Verify reversed LSB-first LTK byte order.
-	if ltkBuf[3+20] != 0xFF || ltkBuf[3+35] != 0x00 {
-		t.Fatalf("expected LSB-first LTK bytes, got first=%x last=%x", ltkBuf[3+20], ltkBuf[3+35])
+	if ltkBuf[3+7] != MgmtLTKAuth {
+		t.Fatalf("expected legacy authenticated LTK type 0x01, got 0x%02x", ltkBuf[3+7])
+	}
+	// Verify direct str2buf LTK byte order matching BlueZ src/adapter.c load_ltks.
+	if ltkBuf[3+20] != 0x00 || ltkBuf[3+35] != 0xFF {
+		t.Fatalf("expected direct LTK byte order, got first=%x last=%x", ltkBuf[3+20], ltkBuf[3+35])
+	}
+
+	// LE Secure Connections LTK (EDIV=0, ERand=0) must use P-256 type (0x02/0x03).
+	scAuth := st
+	scAuth.EDIV = 0
+	scAuth.ERand = 0
+	scBuf, err := EncodeLoadLTKParams(false, []domain.BondingState{scAuth})
+	if err != nil || scBuf[3+7] != MgmtLTKP256Auth {
+		t.Fatalf("expected LE SC authenticated LTK type 0x03, got type=0x%02x err=%v", scBuf[3+7], err)
+	}
+	scUnauth := scAuth
+	scUnauth.Authenticated = false
+	scUBuf, err := EncodeLoadLTKParams(false, []domain.BondingState{scUnauth})
+	if err != nil || scUBuf[3+7] != MgmtLTKP256Unauth {
+		t.Fatalf("expected LE SC unauthenticated LTK type 0x02, got type=0x%02x err=%v", scUBuf[3+7], err)
 	}
 
 	irkBuf, err := EncodeLoadIRKParams([]domain.BondingState{st})
 	if err != nil || len(irkBuf) != 2+23 {
 		t.Fatalf("EncodeLoadIRKParams len=%d err=%v", len(irkBuf), err)
 	}
-	if irkBuf[2+7] != 0x00 || irkBuf[2+22] != 0xFF {
-		t.Fatalf("expected LSB-first IRK bytes, got first=%x last=%x", irkBuf[2+7], irkBuf[2+22])
+	if irkBuf[2+7] != 0xFF || irkBuf[2+22] != 0x00 {
+		t.Fatalf("expected direct IRK byte order, got first=%x last=%x", irkBuf[2+7], irkBuf[2+22])
 	}
 }
 

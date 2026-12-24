@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin && !no_bt_roam
 
 package bluetooth
 
@@ -31,6 +31,11 @@ func ApplyLocalIdentity(stateDir string, controllerIdx uint16, addr, addrType st
 	cap.LastIdentityStatus = "FAILED"
 	cap.LastIdentityError = err.Error()
 	return cap, err
+}
+
+func RestorePersistedIdentity(stateDir string) (domain.BTAdapterCapability, bool, error) {
+	_ = stateDir
+	return domain.BTAdapterCapability{}, false, nil
 }
 
 func ExecuteAPAction(stateDir string, act controlwire.RoamingAPActionPayload, onBid func(deviceID, mac, addrType string, rssi int32)) error {

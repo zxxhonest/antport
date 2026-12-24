@@ -16,6 +16,17 @@ const store = useTopologyStore()
 const draftMode = ref<ShareMode>('EXCLUSIVE')
 const busy = ref(false)
 const cardError = ref('')
+const showBonding = ref(false)
+const bondingMsg = ref('')
+const bondingErr = ref('')
+const bondForm = ref({
+  address_type: (props.device.ble_bonding_state?.addr_type === 'public' ? 'public' : 'random') as 'random' | 'public',
+  ltk_hex: '',
+  ediv: 0,
+  erand: 0,
+  irk_hex: '',
+  authenticated: false
+})
 
 const activeMode = computed<ShareMode>(() => {
   if (props.device.consumer_bindings && props.device.consumer_bindings.length > 0) {
@@ -77,13 +88,135 @@ function apRoleLabel(role: RoamingAPStateDTO['role']): string {
   }
 }
 
-function rssiBars(ap: RoamingAPStateDTO): { lit: number; cls: string; text: string } {
-  if (!ap.has_rssi) return { lit: 0, cls: 'weak', text: '无信号' }
-  const dbm = ap.filtered_rssi_dbm ?? ap.rssi_dbm ?? -100
-  if (dbm >= -60) return { lit: 4, cls: 'strong', text: `${dbm} dBm` }
-  if (dbm >= -72) return { lit: 3, cls: 'strong', text: `${dbm} dBm` }
-  if (dbm >= -82) return { lit: 2, cls: 'mid', text: `${dbm} dBm` }
-  return { lit: 1, cls: 'weak', text: `${dbm} dBm` }
+function resolveAPOS(ap: RoamingAPStateDTO): string {
+  return ap.os_type ?? store.nodes.find((n) => n.node_id === ap.node_id)?.os_type ?? ''
+}
+
+function rssiBars(ap: RoamingAPStateDTO): { lit: number; cls: string; text: string; tip: string; showBars: boolean } {
+  if (ap.has_rssi) {
+    const dbm = ap.filtered_rssi_dbm ?? ap.rssi_dbm ?? -100
+    if (dbm >= -60) return { lit: 4, cls: 'strong', text: `${dbm} dBm`, tip: '实时信号良好', showBars: true }
+    if (dbm >= -72) return { lit: 3, cls: 'strong', text: `${dbm} dBm`, tip: '实时信号正常', showBars: true }
+    if (dbm >= -82) return { lit: 2, cls: 'mid', text: `${dbm} dBm`, tip: '信号偏弱，接近漫游阈值', showBars: true }
+    return { lit: 1, cls: 'weak', text: `${dbm} dBm`, tip: '信号很弱', showBars: true }
+  }
+  if (ap.has_gatt_quality) {
+    const rtt = ap.gatt_rtt_ms ?? 0
+    const loss = ap.gatt_loss_pct ?? 0
+    const count = ap.gatt_probe_count ?? 0
+    const rttText = rtt > 0 ? `${Math.round(rtt)}ms` : '--'
+    const lossText = `${Number.isInteger(loss) ? loss : loss.toFixed(1)}%`
+    const tip = `Windows GATT 实时探测：RTT ${rtt.toFixed(1)} ms，丢包率 ${loss.toFixed(1)}%（近 ${count} 次）`
+    if (loss >= 100 || (rtt === 0 && loss > 0)) {
+      return { lit: 1, cls: 'weak', text: `GATT 丢包 ${lossText}`, tip, showBars: true }
+    }
+    const text = `${rttText} · ${lossText}`
+    if (loss === 0 && rtt <= 45) return { lit: 4, cls: 'strong', text, tip, showBars: true }
+    if (loss <= 5 && rtt <= 90) return { lit: 3, cls: 'strong', text, tip, showBars: true }
+    if (loss <= 15 && rtt <= 180) return { lit: 2, cls: 'mid', text, tip, showBars: true }
+    return { lit: 1, cls: 'weak', text, tip, showBars: true }
+  }
+  const os = resolveAPOS(ap)
+  if (!ap.online) return { lit: 0, cls: 'weak', text: '离线', tip: 'AP 节点离线', showBars: false }
+  if (ap.node_id === props.device.pending_ap_node_id) {
+    return { lit: 0, cls: 'mid', text: '接管中...', tip: '已向该 AP 下发自动回连指令', showBars: false }
+  }
+  if (ap.role === 'ACTIVE') {
+    if (os === 'windows') {
+      if (ap.gatt_probe_paused) {
+        return {
+          lit: 0,
+          cls: 'weak',
+          text: '省电休眠',
+          tip: '超过活跃探测窗口无键鼠输入，已暂停 GATT 探测以便设备进入休眠；操作后自动恢复',
+          showBars: false
+        }
+      }
+      return { lit: 0, cls: 'mid', text: 'GATT 探测中...', tip: '正在通过 Windows GATT 实测延迟与丢包率', showBars: false }
+    }
+    return { lit: 0, cls: 'mid', text: '测距中...', tip: '等待 Linux VHCI 代理返回首次 HCI_Read_RSSI 采样', showBars: false }
+  }
+  return { lit: 0, cls: 'weak', text: '待命', tip: 'BLE 外设连接主 AP 后停止广播，切换或预热扫描时采集 RSSI', showBars: false }
+}
+
+const bondingSyncBadge = computed(() => {
+  const total = (props.device.supported_aps ?? []).length
+  const synced = (props.device.supported_aps ?? []).filter((a) => a.key_synced).length
+  if (props.device.bonding_sync_status === 'SYNCING') {
+    return { label: '正在自动同步...', cls: 'badge-accent' }
+  }
+  if (total > 0 && synced === total) {
+    return { label: `已同步 ${synced}/${total}`, cls: 'badge-ok' }
+  }
+  if (synced > 0) {
+    return { label: `部分同步 ${synced}/${total}`, cls: 'badge-warn' }
+  }
+  if (props.device.bonding_sync_status === 'FAILED') {
+    return { label: '同步未完成', cls: 'badge-warn' }
+  }
+  return { label: '待同步配对', cls: 'badge-off' }
+})
+
+const hasSyncedKey = computed(() => (props.device.supported_aps ?? []).some((a) => a.key_synced))
+
+async function triggerAutoSync(): Promise<void> {
+  bondingMsg.value = ''
+  bondingErr.value = ''
+  try {
+    await antportApi.autoSyncRoamingBonding(props.device.device_id)
+    bondingMsg.value = '已向当前连接 AP 发起自动读取并分发至所有 AP'
+    await store.refreshAll()
+  } catch (e) {
+    bondingErr.value = e instanceof Error ? e.message : String(e)
+  }
+}
+
+async function triggerPushCached(): Promise<void> {
+  bondingMsg.value = ''
+  bondingErr.value = ''
+  try {
+    await antportApi.pushCachedRoamingBonding(props.device.device_id)
+    bondingMsg.value = '已将中枢加密库中的配对信息重新下发至所有在线 AP'
+    await store.refreshAll()
+  } catch (e) {
+    bondingErr.value = e instanceof Error ? e.message : String(e)
+  }
+}
+
+async function submitBonding(): Promise<void> {
+  bondingMsg.value = ''
+  bondingErr.value = ''
+  const ltk = bondForm.value.ltk_hex.replace(/[\s:-]/g, '').toUpperCase()
+  const irk = bondForm.value.irk_hex.replace(/[\s:-]/g, '').toUpperCase()
+  if (ltk && ltk.length !== 32) {
+    bondingErr.value = 'LTK 应为 32 位十六进制字符串（16 字节）'
+    return
+  }
+  if (irk && irk.length !== 32) {
+    bondingErr.value = 'IRK 应为 32 位十六进制字符串（16 字节）'
+    return
+  }
+  if (!ltk && !irk) {
+    bondingErr.value = '请至少填写 LTK 或 IRK'
+    return
+  }
+  try {
+    await antportApi.syncRoamingBonding(props.device.device_id, {
+      device_mac: props.device.device_mac,
+      cluster_mac: store.roamingConfig?.ble_policy?.cluster_ble_addr,
+      address_type: bondForm.value.address_type,
+      ltk_hex: ltk,
+      ediv: Number(bondForm.value.ediv) || 0,
+      erand: Number(bondForm.value.erand) || 0,
+      key_size: 16,
+      authenticated: bondForm.value.authenticated,
+      irk_hex: irk
+    })
+    bondingMsg.value = '已加密保存并下发至所有在线 AP'
+    await store.refreshAll()
+  } catch (e) {
+    bondingErr.value = e instanceof Error ? e.message : String(e)
+  }
 }
 
 function isAPClickable(ap: RoamingAPStateDTO): boolean {
@@ -248,6 +381,9 @@ async function onRemoveFromPool(): Promise<void> {
       </div>
 
       <div v-if="handoverNotice" class="handover-banner">{{ handoverNotice }}</div>
+      <div v-if="device.handover_hint" class="error-banner" style="margin: 0 0 8px; background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.4); color: #fde68a">
+        {{ device.handover_hint }}
+      </div>
 
       <div v-if="device.supported_aps.length === 0" style="font-size: 12px; color: var(--text-muted)">
         暂无支持漫游的 AP 节点
@@ -281,9 +417,9 @@ async function onRemoveFromPool(): Promise<void> {
           </div>
           <div class="ap-pill-meta">
             <span>{{ apRoleLabel(ap.role) }}<template v-if="ap.key_synced && device.roaming_track === 'ble_identity_clone'"> · 密钥就绪</template></span>
-            <span style="display: inline-flex; align-items: center; gap: 4px" class="mono">
+            <span style="display: inline-flex; align-items: center; gap: 4px" class="mono" :title="rssiBars(ap).tip">
               <span>{{ rssiBars(ap).text }}</span>
-              <span class="signal-bars" :class="rssiBars(ap).cls" aria-hidden="true">
+              <span v-if="rssiBars(ap).showBars" class="signal-bars" :class="rssiBars(ap).cls" aria-hidden="true">
                 <span :class="{ lit: rssiBars(ap).lit >= 1 }" />
                 <span :class="{ lit: rssiBars(ap).lit >= 2 }" />
                 <span :class="{ lit: rssiBars(ap).lit >= 3 }" />
@@ -356,6 +492,67 @@ async function onRemoveFromPool(): Promise<void> {
           >
             独占 · 仅此终端
           </button>
+        </div>
+      </div>
+      <div v-if="device.roaming_track === 'ble_identity_clone'" style="margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border)">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap">
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+            <span class="field-label" style="font-weight: 600">多 AP 配对同步</span>
+            <span class="badge" :class="bondingSyncBadge.cls">{{ bondingSyncBadge.label }}</span>
+          </div>
+          <div style="display: flex; gap: 6px; flex-wrap: wrap">
+            <button type="button" class="btn btn-primary btn-sm" @click="triggerAutoSync">自动同步配对</button>
+            <button
+              v-if="hasSyncedKey"
+              type="button"
+              class="btn btn-sm"
+              title="直接将中枢加密库中已保存的配对信息重新下发至所有在线 AP（无需源 AP 仍保留配对）"
+              @click="triggerPushCached"
+            >
+              重推已存
+            </button>
+            <button type="button" class="btn btn-sm" @click="showBonding = !showBonding">
+              {{ showBonding ? '收起高级' : '高级：手动' }}
+            </button>
+          </div>
+        </div>
+        <div
+          v-if="device.bonding_sync_error"
+          style="margin-top: 8px; font-size: 12px; line-height: 1.45; padding: 8px 10px; border-radius: 8px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); color: #fde68a"
+        >
+          {{ device.bonding_sync_error }}
+        </div>
+        <div v-if="bondingErr && !showBonding" class="error-banner" style="margin: 8px 0 0">{{ bondingErr }}</div>
+        <div v-if="bondingMsg && !showBonding" class="notice-ok" style="margin: 8px 0 0">{{ bondingMsg }}</div>
+        <div v-if="showBonding" style="display: flex; flex-direction: column; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border)">
+          <div class="field-label">仅用于排障时手动填入；正常使用请点击上方「自动同步配对」。</div>
+          <div class="form-grid">
+            <div class="field">
+              <label class="field-label">外设地址类型</label>
+              <select v-model="bondForm.address_type" class="select">
+                <option value="random">random（静态随机）</option>
+                <option value="public">public（公共地址）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label">LTK（32 位大端 Hex）</label>
+              <input v-model="bondForm.ltk_hex" class="input mono" placeholder="00112233...CCDDEEFF" />
+            </div>
+            <div class="field">
+              <label class="field-label">EDIV / ERand（Legacy 可选）</label>
+              <div style="display: flex; gap: 6px">
+                <input v-model.number="bondForm.ediv" type="number" class="input" style="width: 90px" placeholder="EDIV" />
+                <input v-model.number="bondForm.erand" type="number" class="input" style="flex: 1" placeholder="ERand" />
+              </div>
+            </div>
+            <div class="field">
+              <label class="field-label">IRK（可选，32 位大端 Hex）</label>
+              <input v-model="bondForm.irk_hex" class="input mono" placeholder="FFEEDDCC...33221100" />
+            </div>
+          </div>
+          <div v-if="bondingErr" class="error-banner" style="margin: 0">{{ bondingErr }}</div>
+          <div v-if="bondingMsg" class="notice-ok" style="margin: 0">{{ bondingMsg }}</div>
+          <button type="button" class="btn btn-sm" @click="submitBonding">加密保存并分发至所有 AP</button>
         </div>
       </div>
     </div>

@@ -200,6 +200,20 @@ func (s *hubControlServer) SendBondingSync(ctx context.Context, nodeID string, p
 	})
 }
 
+func (s *hubControlServer) SendBondingRequest(ctx context.Context, nodeID string, req controlwire.BondingStateRequestPayload) error {
+	_ = ctx
+	s.mu.RLock()
+	ac, ok := s.conns[nodeID]
+	s.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("control: agent %s not connected", nodeID)
+	}
+	return ac.send(controlwire.HubCommand{
+		Type:            controlwire.CmdBondingStateRequest,
+		BondingStateReq: &req,
+	})
+}
+
 func (s *hubControlServer) SendAPAction(ctx context.Context, nodeID string, action controlwire.RoamingAPActionPayload) error {
 	_ = ctx
 	s.mu.RLock()
@@ -212,6 +226,37 @@ func (s *hubControlServer) SendAPAction(ctx context.Context, nodeID string, acti
 		Type:            controlwire.CmdRoamingAPAction,
 		RoamingAPAction: &action,
 	})
+}
+
+func (s *hubControlServer) SendGattProbeConfig(ctx context.Context, nodeID string, cfg controlwire.GattProbeConfigPayload) error {
+	_ = ctx
+	s.mu.RLock()
+	ac, ok := s.conns[nodeID]
+	s.mu.RUnlock()
+	if !ok {
+		return nil
+	}
+	return ac.send(controlwire.HubCommand{
+		Type:            controlwire.CmdGattProbeConfig,
+		GattProbeConfig: &cfg,
+	})
+}
+
+func (s *hubControlServer) BroadcastGattProbeConfig(ctx context.Context, cfg controlwire.GattProbeConfigPayload) {
+	_ = ctx
+	s.mu.RLock()
+	targets := make([]*agentConn, 0, len(s.conns))
+	for _, ac := range s.conns {
+		targets = append(targets, ac)
+	}
+	s.mu.RUnlock()
+	cmd := controlwire.HubCommand{
+		Type:            controlwire.CmdGattProbeConfig,
+		GattProbeConfig: &cfg,
+	}
+	for _, ac := range targets {
+		_ = ac.send(cmd)
+	}
 }
 
 func (s *hubControlServer) PushHotkeyConfig(ctx context.Context, nodeID string, escapeHotkey string, slots []domain.HotkeySlot) error {
@@ -373,11 +418,22 @@ func (s *hubControlServer) handleControlStream(ctx context.Context, conn *tls.Co
 		return
 	}
 
-	// Push current hotkey configuration upon connection.
+	// Push current hotkey and GATT probe configurations upon connection.
 	if s.repo != nil {
 		if slots, err := s.repo.ListHotkeySlots(ctx); err == nil {
 			_ = s.PushHotkeyConfig(ctx, nodeID, s.escapeHotkey, slots)
 		}
+	}
+	s.mu.RLock()
+	roamRef := s.roam
+	s.mu.RUnlock()
+	if roamRef != nil {
+		en, iv, idle := roamRef.GetConfig().BLEPolicy.EffectiveGattProbePolicy()
+		_ = s.SendGattProbeConfig(ctx, nodeID, controlwire.GattProbeConfigPayload{
+			Enabled:     en,
+			IntervalMS:  iv,
+			IdleWindowS: idle,
+		})
 	}
 
 	for {
@@ -469,11 +525,18 @@ func (s *hubControlServer) handleControlStream(ctx context.Context, conn *tls.Co
 						if it.ObservedUnixMS > 0 {
 							ts = time.UnixMilli(it.ObservedUnixMS).UTC()
 						}
+						hasRSSI := it.HasRSSI || !it.HasGattQuality
 						obs = append(obs, roaming.RssiObservation{
-							NodeID:    nodeID,
-							DeviceMAC: it.DeviceMAC,
-							RssiDBm:   it.RssiDBm,
-							Observed:  ts,
+							NodeID:          nodeID,
+							DeviceMAC:       it.DeviceMAC,
+							RssiDBm:         it.RssiDBm,
+							HasRSSI:         hasRSSI,
+							GattRTTMS:       it.GattRTTMS,
+							GattLossPct:     it.GattLossPct,
+							GattProbeCount:  it.GattProbeCount,
+							HasGattQuality:  it.HasGattQuality,
+							GattProbePaused: it.GattProbePaused,
+							Observed:        ts,
 						})
 					}
 					_, _ = roam.IngestRSSI(ctx, obs)
@@ -494,7 +557,7 @@ func (s *hubControlServer) handleControlStream(ctx context.Context, conn *tls.Co
 				roam := s.roam
 				s.mu.RUnlock()
 				if roam != nil {
-					_ = roam.SaveAndSyncBondingState(ctx, msg.BondingUpload.DeviceID, msg.BondingUpload.State)
+					roam.HandleBondingUpload(ctx, nodeID, *msg.BondingUpload)
 				}
 			}
 		}

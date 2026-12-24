@@ -93,6 +93,9 @@ func runAgent(args []string) error {
 	name := fs.String("name", "", "display name override")
 	p2pListen := fs.String("p2p-listen", "", "local A2A QUIC/TLS listen address")
 	includeVirtual := fs.Bool("include-virtual", false, "include virtual/software audio devices")
+	vhciProxy := fs.String("vhci-proxy", "", "Linux VHCI Public-MAC proxy mode: auto|off")
+	vhciHCI := fs.Int("vhci-hci", -1, "physical HCI controller index for VHCI proxy (-1 auto)")
+	vhciVendorOp := fs.String("vhci-vendor-opcode", "", "vendor HCI opcode hex for Public MAC override (e.g. 0xFC1A for MTK)")
 	mockHID := fs.Bool("mock-hid", false, "use safe in-memory mock HID source/sink for testing")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -117,6 +120,13 @@ func runAgent(args []string) error {
 	if *includeVirtual {
 		cfg.IncludeVirtual = true
 	}
+	if *vhciProxy != "" {
+		cfg.VHCIProxyMode = *vhciProxy
+	}
+	if *vhciVendorOp != "" {
+		cfg.VHCIVendorOpcode = *vhciVendorOp
+	}
+	bluetooth.ConfigureVHCI(cfg.VHCIProxyMode, *vhciHCI, cfg.VHCIVendorOpcode)
 	if *mockHID {
 		cfg.MockHID = true
 	}

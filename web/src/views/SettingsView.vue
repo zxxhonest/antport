@@ -151,6 +151,20 @@ async function copyJoinCmd(): Promise<void> {
           <label class="field-label">漫游保护冷却 (s)</label>
           <input v-model.number="roamDraft.ble_policy.roam_cooldown_seconds" type="number" class="input" />
         </div>
+        <div class="field">
+          <label class="field-label">GATT 探测间隔 (ms)</label>
+          <input v-model.number="roamDraft.ble_policy.gatt_probe_interval_ms" type="number" min="500" max="60000" class="input" placeholder="2500" />
+        </div>
+        <div class="field">
+          <label class="field-label">按键后活跃探测窗口 (秒，0=始终)</label>
+          <input v-model.number="roamDraft.ble_policy.gatt_probe_idle_window_s" type="number" min="0" class="input" placeholder="180" />
+        </div>
+      </div>
+      <div style="display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 14px; font-size: 13px">
+        <label style="display: inline-flex; align-items: center; gap: 6px; cursor: pointer">
+          <input v-model="roamDraft.ble_policy.gatt_probe_enabled" type="checkbox" />
+          启用 Windows GATT 延迟与丢包探测（默认仅在有输入后 3 分钟内探测，方便设备休眠）
+        </label>
       </div>
 
       <div class="field-label" style="margin-bottom: 8px; font-weight: 600">轨道 B · 经典蓝牙多配对保守策略</div>

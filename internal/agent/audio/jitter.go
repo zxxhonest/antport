@@ -1,3 +1,5 @@
+//go:build !no_audio
+
 package audio
 
 import (

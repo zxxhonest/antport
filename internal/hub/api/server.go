@@ -548,6 +548,32 @@ func (s *httpServer) handleRoamingDeviceByID(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	if len(parts) == 2 && parts[1] == "auto-sync-bonding" {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := s.opts.Roaming.RequestAutoSyncBonding(r.Context(), deviceID); err != nil {
+			writeRoamingErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": "syncing", "device_id": deviceID})
+		return
+	}
+
+	if len(parts) == 2 && parts[1] == "push-cached-bonding" {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := s.opts.Roaming.PushCachedBonding(r.Context(), deviceID); err != nil {
+			writeRoamingErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": "pushed", "device_id": deviceID})
+		return
+	}
+
 	if len(parts) == 2 && parts[1] == "bonding" {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

@@ -215,7 +215,7 @@ func (r *fileRepository) DeleteRoamingDevice(ctx context.Context, deviceID strin
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.data.RoamingDevices, deviceID)
-	delete(r.data.RoamingBondingStates, deviceID)
+	// Keep RoamingBondingStates so re-onboarding the same MAC recognizes the already-synced key.
 	return r.persistLocked()
 }
 

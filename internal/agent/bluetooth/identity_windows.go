@@ -1,10 +1,11 @@
-//go:build windows
+//go:build windows && !no_bt_roam
 
 package bluetooth
 
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"syscall"
 	"time"
@@ -153,20 +154,26 @@ func ApplyLocalIdentity(stateDir string, controllerIdx uint16, addr, addrType st
 	return cap, err
 }
 
+func RestorePersistedIdentity(stateDir string) (domain.BTAdapterCapability, bool, error) {
+	_ = stateDir
+	return domain.BTAdapterCapability{}, false, nil
+}
+
 func ExecuteAPAction(stateDir string, act controlwire.RoamingAPActionPayload, onBid func(deviceID, mac, addrType string, rssi int32)) error {
 	_ = stateDir
 	_ = onBid
-	return fmt.Errorf("windows native Bluetooth stack does not support roaming AP action %q", act.Action)
-}
-
-func SyncLocalBondingState(stateDir string, st domain.BondingState) error {
-	_ = stateDir
-	_ = st
-	return errors.New("windows SYSTEM registry bonding sync lands in M3.4")
-}
-
-func ReadLocalBondingState(clusterMAC, deviceMAC string) (domain.BondingState, error) {
-	_ = clusterMAC
-	_ = deviceMAC
-	return domain.BondingState{}, errors.New("windows SYSTEM registry bonding read lands in M3.4")
+	switch act.Action {
+	case "DISCONNECT_AND_BLOCK":
+		return disconnectAndBlockWindowsBLE(act.DeviceMAC, act.BlockSeconds)
+	case "UNBLOCK":
+		return restoreWindowsBLE(act.DeviceMAC)
+	case "CONNECT_DEVICE":
+		// Ensure any locally suppressed GATT services for this peripheral are restored and re-scanned.
+		return restoreWindowsBLE(act.DeviceMAC)
+	case "PREHEAT_SCAN":
+		slog.Debug("windows native Bluetooth stack skips mgmt PREHEAT_SCAN", "mac", act.DeviceMAC)
+		return nil
+	default:
+		return fmt.Errorf("windows native Bluetooth stack does not support roaming AP action %q", act.Action)
+	}
 }

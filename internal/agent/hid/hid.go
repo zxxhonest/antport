@@ -3,10 +3,32 @@ package hid
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 
 	"antport/internal/hub/domain"
 	"antport/pkg/protocol"
 )
+
+var rawInputActivityHook atomic.Value // func(mac string)
+
+// SetRawInputActivityHook registers a lightweight callback fired whenever local input
+// activity is observed for a specific Bluetooth MAC (used to gate Windows GATT probes
+// so idle peripherals can enter sleep).
+func SetRawInputActivityHook(fn func(mac string)) {
+	if fn == nil {
+		rawInputActivityHook.Store((func(string))(nil))
+		return
+	}
+	rawInputActivityHook.Store(fn)
+}
+
+func notifyRawInputActivity(mac string) {
+	if v := rawInputActivityHook.Load(); v != nil {
+		if fn, ok := v.(func(string)); ok && fn != nil {
+			fn(mac)
+		}
+	}
+}
 
 // ErrNotImplemented indicates a platform backend stub pending milestone implementation.
 var ErrNotImplemented = errors.New("hid: platform driver not yet implemented")

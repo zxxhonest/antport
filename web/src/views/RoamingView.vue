@@ -15,6 +15,7 @@ const formErr = ref('')
 // Cluster identity formation state (M3.2)
 const clusterAddr = ref('')
 const clusterAddrType = ref<'random' | 'public'>('random')
+const clusterFormTouched = ref(false)
 const clusterBusy = ref(false)
 const clusterMsg = ref('')
 const clusterErr = ref('')
@@ -22,12 +23,12 @@ const clusterErr = ref('')
 watch(
   () => store.roamingConfig,
   (cfg) => {
-    if (cfg && !clusterAddr.value) {
+    if (cfg && !clusterFormTouched.value) {
       clusterAddr.value = cfg.ble_policy.cluster_ble_addr
       clusterAddrType.value = cfg.ble_policy.addr_type
     }
   },
-  { immediate: true }
+  { immediate: true, deep: true }
 )
 
 function normMAC(m?: string): string {
@@ -50,6 +51,7 @@ function apClusterStatus(n: AgentNodeDTO): { label: string; cls: string } {
 
 async function generateClusterStatic(): Promise<void> {
   const res = await antportApi.generateStaticAddr()
+  clusterFormTouched.value = true
   clusterAddr.value = res.addr
   clusterAddrType.value = 'random'
 }
@@ -63,6 +65,7 @@ async function applyClusterIdentityAll(): Promise<void> {
       addr: clusterAddr.value.trim(),
       addr_type: clusterAddrType.value
     })
+    clusterFormTouched.value = false
     const skipCount = Object.keys(res.skipped ?? {}).length
     clusterMsg.value = `已向 ${res.dispatched.length} 个 AP 下发 ${res.cluster_addr} (${res.addr_type})${skipCount > 0 ? `，跳过 ${skipCount} 个节点` : ''}。`
     await store.refreshAll()
@@ -244,10 +247,10 @@ function onRemoved(): void {
         <div class="field">
           <label class="field-label">目标集群地址类型</label>
           <div class="segmented" style="width: 100%">
-            <button type="button" :class="{ active: clusterAddrType === 'random' }" @click="clusterAddrType = 'random'">
+            <button type="button" :class="{ active: clusterAddrType === 'random' }" @click="clusterAddrType = 'random'; clusterFormTouched = true">
               Static Random (推荐)
             </button>
-            <button type="button" :class="{ active: clusterAddrType === 'public' }" @click="clusterAddrType = 'public'">
+            <button type="button" :class="{ active: clusterAddrType === 'public' }" @click="clusterAddrType = 'public'; clusterFormTouched = true">
               Public 公共地址
             </button>
           </div>
@@ -255,7 +258,7 @@ function onRemoved(): void {
         <div class="field">
           <label class="field-label">集群统一蓝牙地址</label>
           <div style="display: flex; gap: 6px">
-            <input v-model="clusterAddr" class="input mono" style="flex: 1" placeholder="C2:4A:7E:91:3B:05" />
+            <input v-model="clusterAddr" class="input mono" style="flex: 1" placeholder="C2:4A:7E:91:3B:05" @input="clusterFormTouched = true" />
             <button v-if="clusterAddrType === 'random'" type="button" class="btn btn-sm" @click="generateClusterStatic">
               随机生成
             </button>
@@ -287,7 +290,10 @@ function onRemoved(): void {
               Static {{ n.bt_adapter?.can_set_static_addr ? '✓' : '✕' }}
             </span>
             <span class="badge" :class="n.bt_adapter?.can_set_public_addr ? 'badge-ok' : 'badge-off'">
-              Public {{ n.bt_adapter?.can_set_public_addr ? '✓' : '✕' }}
+              Public {{ n.bt_adapter?.can_set_public_addr ? (n.bt_adapter.public_addr_method === 'vhci_proxy' ? '✓ VHCI' : '✓') : '✕' }}
+            </span>
+            <span v-if="n.bt_adapter?.proxy_active" class="badge badge-accent">
+              hci{{ n.bt_adapter.physical_index ?? 0 }}→{{ n.bt_adapter.virtual_index ?? 1 }}
             </span>
             <button
               v-if="n.status === 'ONLINE' && ((clusterAddrType === 'random' && n.bt_adapter?.can_set_static_addr) || (clusterAddrType === 'public' && n.bt_adapter?.can_set_public_addr))"

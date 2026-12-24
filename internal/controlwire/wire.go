@@ -65,9 +65,11 @@ const (
 	CmdHeartbeatAck       = "HEARTBEAT_ACK"
 	CmdRouteDirective     = "ROUTE_DIRECTIVE"
 	CmdHotkeyConfig       = "HOTKEY_CONFIG"
-	CmdClusterIdentitySet = "CLUSTER_IDENTITY_SET"
-	CmdBondingStateSync   = "BONDING_STATE_SYNC"
-	CmdRoamingAPAction    = "ROAMING_AP_ACTION"
+	CmdClusterIdentitySet  = "CLUSTER_IDENTITY_SET"
+	CmdBondingStateSync    = "BONDING_STATE_SYNC"
+	CmdBondingStateRequest = "BONDING_STATE_REQUEST"
+	CmdRoamingAPAction     = "ROAMING_AP_ACTION"
+	CmdGattProbeConfig     = "GATT_PROBE_CONFIG"
 )
 
 // AgentMessage is the envelope sent by ant-agent over the mTLS control stream.
@@ -137,7 +139,16 @@ type HubCommand struct {
 	HotkeyConfig       *HotkeyConfigPayload        `json:"hotkey_config,omitempty"`
 	ClusterIdentitySet *ClusterIdentitySetPayload  `json:"cluster_identity_set,omitempty"`
 	BondingStateSync   *BondingStatePayload        `json:"bonding_state_sync,omitempty"`
+	BondingStateReq    *BondingStateRequestPayload `json:"bonding_state_req,omitempty"`
 	RoamingAPAction    *RoamingAPActionPayload     `json:"roaming_ap_action,omitempty"`
+	GattProbeConfig    *GattProbeConfigPayload     `json:"gatt_probe_config,omitempty"`
+}
+
+// GattProbeConfigPayload configures Windows GATT link-quality probing to preserve peripheral sleep.
+type GattProbeConfigPayload struct {
+	Enabled     bool `json:"enabled"`
+	IntervalMS  int  `json:"interval_ms"`
+	IdleWindowS int  `json:"idle_window_s"` // 0 = always probe; >0 = only probe within N seconds of last input
 }
 
 // APCapabilityPayload reports the host's Bluetooth controller identity & modification capabilities.
@@ -164,12 +175,18 @@ type ClusterIdentitySetPayload struct {
 	Persist         bool   `json:"persist,omitempty"`
 }
 
-// RoamingRSSIItem carries one RSSI measurement for a roaming peripheral.
+// RoamingRSSIItem carries one RSSI or Windows GATT link-quality measurement for a roaming peripheral.
 type RoamingRSSIItem struct {
-	DeviceMAC      string `json:"device_mac"`
-	RssiDBm        int32  `json:"rssi_dbm"`
-	ObservedUnixMS int64  `json:"observed_unix_ms,omitempty"`
-	Source         string `json:"source,omitempty"` // "hci_read_rssi" | "le_adv"
+	DeviceMAC      string  `json:"device_mac"`
+	RssiDBm        int32   `json:"rssi_dbm,omitempty"`
+	HasRSSI        bool    `json:"has_rssi,omitempty"`
+	GattRTTMS      float64 `json:"gatt_rtt_ms,omitempty"`
+	GattLossPct    float64 `json:"gatt_loss_pct,omitempty"`
+	GattProbeCount  int     `json:"gatt_probe_count,omitempty"`
+	HasGattQuality  bool    `json:"has_gatt_quality,omitempty"`
+	GattProbePaused bool    `json:"gatt_probe_paused,omitempty"`
+	ObservedUnixMS  int64   `json:"observed_unix_ms,omitempty"`
+	Source         string  `json:"source,omitempty"` // "hci_read_rssi" | "le_adv" | "win_gatt_probe"
 }
 
 type RoamingRSSIBatchPayload struct {
@@ -187,6 +204,15 @@ type RoamingBidReportPayload struct {
 type BondingStatePayload struct {
 	DeviceID string              `json:"device_id"`
 	State    domain.BondingState `json:"state"`
+	Error    string              `json:"error,omitempty"`
+}
+
+// BondingStateRequestPayload asks an AP that currently holds a paired device to read
+// its OS pairing context and upload it via BONDING_STATE_UPLOAD for cluster-wide sync.
+type BondingStateRequestPayload struct {
+	DeviceID   string `json:"device_id"`
+	DeviceMAC  string `json:"device_mac"`
+	ClusterMAC string `json:"cluster_mac,omitempty"`
 }
 
 // RoamingAPActionPayload commands an AP during the Track A 5-step BLE handover state machine.

@@ -30,6 +30,7 @@ const (
 	MgmtOpSetStaticAddress uint16 = 0x002B
 	MgmtOpLoadIRKs         uint16 = 0x0030
 	MgmtOpAddDevice        uint16 = 0x0033
+	MgmtOpRemoveDevice     uint16 = 0x0034
 	MgmtOpLoadConnParam    uint16 = 0x0035
 	MgmtOpReadConfigInfo   uint16 = 0x0037
 	MgmtOpSetPublicAddress uint16 = 0x0039
@@ -58,6 +59,12 @@ const (
 	MgmtAddrBREDR    uint8 = 0x00
 	MgmtAddrLEPublic uint8 = 0x01
 	MgmtAddrLERandom uint8 = 0x02
+
+	// BlueZ mgmt LTK types (include/net/bluetooth/mgmt.h).
+	MgmtLTKUnauth     uint8 = 0x00
+	MgmtLTKAuth       uint8 = 0x01
+	MgmtLTKP256Unauth uint8 = 0x02
+	MgmtLTKP256Auth   uint8 = 0x03
 
 	// MGMT_OP_ADD_DEVICE actions.
 	MgmtAddDeviceBackground uint8 = 0x00
@@ -287,6 +294,18 @@ func EvalMgmtCapability(
 	}
 }
 
+// BlueZInfoAddrType maps canonical address types to BlueZ info file syntax.
+// BlueZ src/adapter.c get_le_addr_type() ONLY recognizes "public" and "static";
+// writing "random" silently falls back to BDADDR_LE_PUBLIC.
+func BlueZInfoAddrType(addrType string) string {
+	switch strings.ToLower(strings.TrimSpace(addrType)) {
+	case "random", "static", "static_random":
+		return "static"
+	default:
+		return "public"
+	}
+}
+
 // ParseBlueZInfo extracts BLE LTK/ERand/EDIV/IRK/AddressType from a BlueZ info INI file.
 func ParseBlueZInfo(content string) (domain.BondingState, error) {
 	var st domain.BondingState
@@ -310,7 +329,12 @@ func ParseBlueZInfo(content string) (domain.BondingState, error) {
 		switch section {
 		case "General":
 			if k == "AddressType" {
-				st.AddressType = strings.ToLower(v)
+				switch strings.ToLower(v) {
+				case "static", "random", "static_random":
+					st.AddressType = "random"
+				default:
+					st.AddressType = "public"
+				}
 			}
 		case "LongTermKey":
 			switch k {
@@ -346,15 +370,21 @@ func ParseBlueZInfo(content string) (domain.BondingState, error) {
 	return st, nil
 }
 
-// FormatBlueZInfo builds a BlueZ-compatible info file if raw BlueZInfo was not provided.
+// FormatBlueZInfo builds a BlueZ-compatible info file if raw BlueZInfo was not provided,
+// and ensures AddressType uses BlueZ's required "static" value for BLE random addresses.
 func FormatBlueZInfo(st domain.BondingState) string {
 	if strings.TrimSpace(st.BlueZInfo) != "" {
-		return st.BlueZInfo
+		lines := strings.Split(st.BlueZInfo, "\n")
+		for i, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "AddressType=") {
+				val := strings.TrimSpace(strings.TrimPrefix(trimmed, "AddressType="))
+				lines[i] = "AddressType=" + BlueZInfoAddrType(val)
+			}
+		}
+		return strings.Join(lines, "\n")
 	}
-	addrType := st.AddressType
-	if addrType == "" {
-		addrType = "public"
-	}
+	addrType := BlueZInfoAddrType(st.AddressType)
 	keySize := st.KeySize
 	if keySize == 0 {
 		keySize = 16
@@ -367,7 +397,7 @@ func FormatBlueZInfo(st domain.BondingState) string {
 	b.WriteString("[General]\n")
 	b.WriteString("AddressType=")
 	b.WriteString(addrType)
-	b.WriteString("\nTrusted=true\nBlocked=false\n\n")
+	b.WriteString("\nSupportedTechnologies=LE;\nTrusted=true\nBlocked=false\n\n")
 	if st.LTKHex != "" {
 		b.WriteString("[LongTermKey]\n")
 		b.WriteString("Key=" + strings.ToUpper(st.LTKHex) + "\n")
@@ -408,10 +438,16 @@ func EncodeLoadLTKParams(debugKeys bool, items []domain.BondingState) ([]byte, e
 		}
 		copy(buf[off:off+6], bd[:])
 		buf[off+6] = MgmtAddrTypeFromString(it.AddressType)
-		if it.Authenticated {
-			buf[off+7] = 0x01 // Authenticated P-192 / legacy
-		} else {
-			buf[off+7] = 0x00 // Unauthenticated
+		isSC := it.EDIV == 0 && it.ERand == 0
+		switch {
+		case isSC && it.Authenticated:
+			buf[off+7] = MgmtLTKP256Auth
+		case isSC:
+			buf[off+7] = MgmtLTKP256Unauth
+		case it.Authenticated:
+			buf[off+7] = MgmtLTKAuth
+		default:
+			buf[off+7] = MgmtLTKUnauth
 		}
 		buf[off+8] = 1 // Central (master)
 		ks := it.KeySize
@@ -421,10 +457,8 @@ func EncodeLoadLTKParams(debugKeys bool, items []domain.BondingState) ([]byte, e
 		buf[off+9] = ks
 		binary.LittleEndian.PutUint16(buf[off+10:off+12], it.EDIV)
 		binary.LittleEndian.PutUint64(buf[off+12:off+20], it.ERand)
-		// Reverse LTK byte order for BlueZ kernel mgmt_ltk_info.val (LSB first).
-		for i := 0; i < 16; i++ {
-			buf[off+20+i] = keyBytes[15-i]
-		}
+		// BlueZ src/adapter.c load_ltks copies key hex bytes directly via str2buf (no reversal).
+		copy(buf[off+20:off+36], keyBytes)
 		off += 36
 	}
 	return buf, nil
@@ -452,9 +486,8 @@ func EncodeLoadIRKParams(items []domain.BondingState) ([]byte, error) {
 		}
 		copy(buf[off:off+6], bd[:])
 		buf[off+6] = MgmtAddrTypeFromString(it.AddressType)
-		for i := 0; i < 16; i++ {
-			buf[off+7+i] = keyBytes[15-i]
-		}
+		// BlueZ src/adapter.c load_irks copies key hex bytes directly via str2buf (no reversal).
+		copy(buf[off+7:off+23], keyBytes)
 		off += 23
 	}
 	return buf, nil

@@ -139,13 +139,28 @@ func (m *manager) ApplyClusterIdentity(ctx context.Context, nodeIDs []string, ad
 		return ClusterIdentityResult{}, fmt.Errorf("%w: %s", ErrAddrFormatInvalid, targetAddr)
 	}
 
-	// Persist the chosen cluster address into hub config.
+	// Persist the chosen cluster address & mode into hub config.
 	cfg.BLEPolicy.ClusterBLEAddr = targetAddr
 	cfg.BLEPolicy.AddrType = targetType
 	if targetType == "public" {
 		cfg.BLEPolicy.ResolvedMode = domain.RoamingModeAnchorPublic
+		if cfg.BLEPolicy.Mode == domain.RoamingModeStaticRandom {
+			cfg.BLEPolicy.Mode = domain.RoamingModeAuto
+		}
+		if m.reg != nil {
+			for _, n := range m.reg.ListNodes() {
+				if n.BTAdapter != nil && !n.BTAdapter.CanSetPublicAddr && strings.EqualFold(domain.NormalizeMAC(n.BTAdapter.NativeBDAddr), targetAddr) {
+					cfg.BLEPolicy.AnchorNodeID = n.NodeID
+					break
+				}
+			}
+		}
 	} else {
 		cfg.BLEPolicy.ResolvedMode = domain.RoamingModeStaticRandom
+		cfg.BLEPolicy.AnchorNodeID = ""
+		if cfg.BLEPolicy.Mode == domain.RoamingModeAnchorPublic {
+			cfg.BLEPolicy.Mode = domain.RoamingModeAuto
+		}
 	}
 	_, _ = m.UpdateConfig(ctx, cfg)
 
@@ -237,9 +252,199 @@ func (m *manager) HandleIdentityResult(ctx context.Context, nodeID string, res c
 	m.notifyNodeRefresh(nodeID)
 }
 
-// SaveAndSyncBondingState encrypts BLE bonding state (LTK/ERand/EDIV/IRK/GATT Cache) into
-// the hub vault and pushes it to every online AP supporting the roaming device.
+// RequestAutoSyncBonding automatically asks the AP currently holding a paired roaming device
+// to extract its OS pairing info and upload it for encrypted fan-out to all other APs.
+func (m *manager) RequestAutoSyncBonding(ctx context.Context, deviceID string) error {
+	m.mu.Lock()
+	dev, ok := m.devices[deviceID]
+	if !ok {
+		m.mu.Unlock()
+		return ErrDeviceNotFound
+	}
+	disp := m.apDisp
+	srcAP := ""
+	// Prefer active online AP that currently reports the connected endpoint.
+	if ap := findAP(dev.SupportedAPs, dev.ActiveAPNodeID); ap != nil && ap.Online && (ap.EndpointID != "" || ap.Paired) {
+		srcAP = ap.NodeID
+	}
+	if srcAP == "" {
+		for _, ap := range dev.SupportedAPs {
+			if ap.Online && (ap.EndpointID != "" || ap.Paired) {
+				srcAP = ap.NodeID
+				break
+			}
+		}
+	}
+	if srcAP == "" || disp == nil {
+		dev.BondingSyncStatus = "FAILED"
+		if disp == nil {
+			dev.BondingSyncError = "控制面 AP 指令通道尚未就绪"
+		} else {
+			dev.BondingSyncError = "未找到当前已连接该设备的在线 AP，无法自动读取配对信息"
+		}
+		dev.UpdatedAt = time.Now().UTC()
+		m.devices[deviceID] = dev.Clone()
+		out := dev.Clone()
+		m.mu.Unlock()
+		if m.repo != nil {
+			_ = m.repo.UpsertRoamingDevice(ctx, out)
+		}
+		m.emit("roaming.device.updated", out)
+		return errors.New(out.BondingSyncError)
+	}
+	clusterMAC := m.cfg.BLEPolicy.ClusterBLEAddr
+	devMAC := dev.DeviceMAC
+	dev.BondingSyncStatus = "SYNCING"
+	dev.BondingSyncError = ""
+	dev.UpdatedAt = time.Now().UTC()
+	m.devices[deviceID] = dev.Clone()
+	out := dev.Clone()
+	m.mu.Unlock()
+
+	if m.repo != nil {
+		_ = m.repo.UpsertRoamingDevice(ctx, out)
+	}
+	m.emit("roaming.device.updated", out)
+
+	return disp.SendBondingRequest(ctx, srcAP, controlwire.BondingStateRequestPayload{
+		DeviceID:   deviceID,
+		DeviceMAC:  devMAC,
+		ClusterMAC: clusterMAC,
+	})
+}
+
+// HandleBondingUpload processes an automatic bonding upload (or failure report) from an AP node.
+func (m *manager) HandleBondingUpload(ctx context.Context, nodeID string, payload controlwire.BondingStatePayload) {
+	if payload.Error != "" {
+		m.mu.Lock()
+		if cur, ok := m.devices[payload.DeviceID]; ok {
+			cur.BondingSyncStatus = "FAILED"
+			cur.BondingSyncError = payload.Error
+			cur.UpdatedAt = time.Now().UTC()
+			m.devices[payload.DeviceID] = cur.Clone()
+			out := cur.Clone()
+			m.mu.Unlock()
+			if m.repo != nil {
+				_ = m.repo.UpsertRoamingDevice(ctx, out)
+			}
+			m.emit("roaming.device.updated", out)
+			return
+		}
+		m.mu.Unlock()
+		return
+	}
+	if err := m.saveAndSyncBondingInternal(ctx, payload.DeviceID, payload.State, nodeID); err != nil {
+		m.logger.Warn("auto bonding fan-out failed", "device_id", payload.DeviceID, "from_node", nodeID, "err", err)
+	}
+}
+
+// PushCachedBonding re-pushes the already-vaulted bonding context for deviceID to all online APs
+// without requiring the original source AP to still hold the pairing locally.
+func (m *manager) PushCachedBonding(ctx context.Context, deviceID string) error {
+	m.mu.RLock()
+	dev, ok := m.devices[deviceID]
+	if !ok {
+		m.mu.RUnlock()
+		return ErrDeviceNotFound
+	}
+	vault := m.vault
+	disp := m.apDisp
+	aps := append([]domain.RoamingAPState(nil), dev.SupportedAPs...)
+	m.mu.RUnlock()
+
+	if m.repo == nil || vault == nil || disp == nil {
+		return errors.New("roaming: bonding vault or control plane dispatcher unavailable")
+	}
+	blob, err := m.repo.GetRoamingBondingState(ctx, deviceID)
+	if err != nil {
+		return errors.New("中枢加密库中尚无该设备的配对缓存，请先在已连接 AP 上点击「自动同步配对」")
+	}
+	st, err := vault.Open(blob)
+	if err != nil {
+		return err
+	}
+	synced := make(map[string]bool)
+	payload := controlwire.BondingStatePayload{DeviceID: deviceID, State: st}
+	for _, ap := range aps {
+		if !ap.Online {
+			continue
+		}
+		if err := disp.SendBondingSync(ctx, ap.NodeID, payload); err == nil {
+			synced[ap.NodeID] = true
+		}
+	}
+	m.mu.Lock()
+	cur, ok := m.devices[deviceID]
+	if ok {
+		for i := range cur.SupportedAPs {
+			if synced[cur.SupportedAPs[i].NodeID] {
+				cur.SupportedAPs[i].KeySynced = true
+			}
+		}
+		cur.BondingSyncError = ""
+		cur.BondingSyncStatus = computeBondingSyncStatus(cur.SupportedAPs)
+		cur.UpdatedAt = time.Now().UTC()
+		m.devices[deviceID] = cur.Clone()
+		dev = cur.Clone()
+	}
+	m.mu.Unlock()
+	if m.repo != nil {
+		_ = m.repo.UpsertRoamingDevice(ctx, dev)
+	}
+	m.emit("roaming.device.updated", dev)
+	return nil
+}
+
+// pushCachedBondingToAP pushes an already-vaulted pairing context to a newly online AP node.
+func (m *manager) pushCachedBondingToAP(ctx context.Context, deviceID, nodeID string) {
+	m.mu.RLock()
+	vault := m.vault
+	disp := m.apDisp
+	m.mu.RUnlock()
+	if m.repo == nil || vault == nil || disp == nil {
+		return
+	}
+	blob, err := m.repo.GetRoamingBondingState(ctx, deviceID)
+	if err != nil {
+		return
+	}
+	st, err := vault.Open(blob)
+	if err != nil {
+		return
+	}
+	if err := disp.SendBondingSync(ctx, nodeID, controlwire.BondingStatePayload{
+		DeviceID: deviceID,
+		State:    st,
+	}); err != nil {
+		return
+	}
+	m.mu.Lock()
+	cur, ok := m.devices[deviceID]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	if ap := findAP(cur.SupportedAPs, nodeID); ap != nil {
+		ap.KeySynced = true
+	}
+	cur.BondingSyncStatus = computeBondingSyncStatus(cur.SupportedAPs)
+	cur.UpdatedAt = time.Now().UTC()
+	m.devices[deviceID] = cur.Clone()
+	out := cur.Clone()
+	m.mu.Unlock()
+	if m.repo != nil {
+		_ = m.repo.UpsertRoamingDevice(ctx, out)
+	}
+	m.emit("roaming.device.updated", out)
+}
+
+// SaveAndSyncBondingState encrypts BLE bonding state into the hub vault and pushes it
+// to every online AP supporting the roaming device.
 func (m *manager) SaveAndSyncBondingState(ctx context.Context, deviceID string, st domain.BondingState) error {
+	return m.saveAndSyncBondingInternal(ctx, deviceID, st, "")
+}
+
+func (m *manager) saveAndSyncBondingInternal(ctx context.Context, deviceID string, st domain.BondingState, sourceNodeID string) error {
 	m.mu.Lock()
 	dev, ok := m.devices[deviceID]
 	if !ok {
@@ -253,23 +458,17 @@ func (m *manager) SaveAndSyncBondingState(ctx context.Context, deviceID string, 
 		st.DeviceMAC = dev.DeviceMAC
 	}
 	if st.AddressType == "" {
-		st.AddressType = m.cfg.BLEPolicy.AddrType
-		if st.AddressType == "" {
-			st.AddressType = "random"
-		}
+		st.AddressType = "random"
 	}
 	vault := m.vault
 	disp := m.apDisp
 	m.mu.Unlock()
 
 	if m.repo != nil {
-		var blob []byte
-		var err error
-		if vault != nil {
-			blob, err = vault.Seal(st)
-		} else {
+		if vault == nil {
 			return errors.New("roaming: bonding vault not initialized")
 		}
+		blob, err := vault.Seal(st)
 		if err != nil {
 			return err
 		}
@@ -278,15 +477,18 @@ func (m *manager) SaveAndSyncBondingState(ctx context.Context, deviceID string, 
 		}
 	}
 
-	// Fan out encrypted-over-mTLS bonding context to all online AP nodes in SupportedAPs.
 	synced := make(map[string]bool)
+	if sourceNodeID != "" {
+		synced[sourceNodeID] = true
+	}
 	if disp != nil {
 		payload := controlwire.BondingStatePayload{DeviceID: deviceID, State: st}
 		for _, ap := range dev.SupportedAPs {
-			if ap.Online {
-				if err := disp.SendBondingSync(ctx, ap.NodeID, payload); err == nil {
-					synced[ap.NodeID] = true
-				}
+			if ap.NodeID == sourceNodeID || !ap.Online {
+				continue
+			}
+			if err := disp.SendBondingSync(ctx, ap.NodeID, payload); err == nil {
+				synced[ap.NodeID] = true
 			}
 		}
 	}
@@ -304,6 +506,8 @@ func (m *manager) SaveAndSyncBondingState(ctx context.Context, deviceID string, 
 		}
 		cur.BLEBondingState.AddrType = st.AddressType
 		cur.BLEBondingState.GATTCacheVersion++
+		cur.BondingSyncError = ""
+		cur.BondingSyncStatus = computeBondingSyncStatus(cur.SupportedAPs)
 		cur.UpdatedAt = time.Now().UTC()
 		m.devices[deviceID] = cur.Clone()
 		dev = cur.Clone()
@@ -315,6 +519,25 @@ func (m *manager) SaveAndSyncBondingState(ctx context.Context, deviceID string, 
 	}
 	m.emit("roaming.device.updated", dev)
 	return nil
+}
+
+func computeBondingSyncStatus(aps []domain.RoamingAPState) string {
+	if len(aps) == 0 {
+		return ""
+	}
+	synced := 0
+	for _, ap := range aps {
+		if ap.KeySynced {
+			synced++
+		}
+	}
+	if synced == len(aps) {
+		return "SYNCED"
+	}
+	if synced > 0 {
+		return "PARTIAL"
+	}
+	return "FAILED"
 }
 
 // evaluateBLETrigger runs the Track A 5-step BLE handover state machine on active AP RSSI updates.
@@ -368,10 +591,7 @@ func (m *manager) evaluateBLETrigger(ctx context.Context, deviceID string, now t
 	}
 	fromAP := dev.ActiveAPNodeID
 	mac := dev.DeviceMAC
-	addrType := "public"
-	if dev.BLEBondingState != nil && dev.BLEBondingState.AddrType != "" {
-		addrType = dev.BLEBondingState.AddrType
-	}
+	addrType := inferPeripheralAddrType(dev)
 	blockSec := m.cfg.BLEPolicy.BlockCooldownSeconds
 	bidWin := time.Duration(m.cfg.BLEPolicy.BidWindowMS) * time.Millisecond
 	if bidWin <= 0 {
@@ -455,10 +675,7 @@ func (m *manager) finalizeBLEBid(ctx context.Context, deviceID string) {
 		}
 	}
 	mac := dev.DeviceMAC
-	addrType := "public"
-	if dev.BLEBondingState != nil && dev.BLEBondingState.AddrType != "" {
-		addrType = dev.BLEBondingState.AddrType
-	}
+	addrType := inferPeripheralAddrType(dev)
 	cooldown := time.Duration(m.cfg.BLEPolicy.RoamCooldownSeconds) * time.Second
 	if cooldown <= 0 {
 		cooldown = 15 * time.Second
@@ -526,6 +743,21 @@ func (m *manager) neighborAPsLocked(dev domain.RoamingDevice, activeAP string) [
 		}
 	}
 	return out
+}
+
+func inferPeripheralAddrType(dev domain.RoamingDevice) string {
+	if dev.BLEBondingState != nil && strings.TrimSpace(dev.BLEBondingState.AddrType) != "" {
+		switch strings.ToLower(strings.TrimSpace(dev.BLEBondingState.AddrType)) {
+		case "random", "static", "static_random":
+			return "random"
+		case "public":
+			return "public"
+		}
+	}
+	if domain.IsValidStaticRandomMAC(dev.DeviceMAC) {
+		return "random"
+	}
+	return "public"
 }
 
 func newRequestID() string {

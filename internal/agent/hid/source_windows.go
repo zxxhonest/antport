@@ -253,6 +253,7 @@ func (s *winHookSource) recordRawInput(lParam uintptr) {
 	if mac == "" {
 		return
 	}
+	notifyRawInputActivity(mac)
 	s.rawMu.Lock()
 	if hdr.Type == rimTypeKbd {
 		if s.lastKbdMAC != mac {

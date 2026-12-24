@@ -78,7 +78,9 @@ type mTLSControlClient struct {
 	hotkeys       chan controlwire.HotkeyConfigPayload
 	identityCmds  chan controlwire.ClusterIdentitySetPayload
 	bondingCmds   chan controlwire.BondingStatePayload
+	bondingReqs   chan controlwire.BondingStateRequestPayload
 	apActionCmds  chan controlwire.RoamingAPActionPayload
+	gattCfgCmds   chan controlwire.GattProbeConfigPayload
 
 	mu      sync.Mutex
 	conn    *tls.Conn
@@ -98,7 +100,9 @@ func NewControlClient(identity security.AgentIdentityProvider, logger *slog.Logg
 		hotkeys:      make(chan controlwire.HotkeyConfigPayload, 8),
 		identityCmds: make(chan controlwire.ClusterIdentitySetPayload, 8),
 		bondingCmds:  make(chan controlwire.BondingStatePayload, 16),
+		bondingReqs:  make(chan controlwire.BondingStateRequestPayload, 16),
 		apActionCmds: make(chan controlwire.RoamingAPActionPayload, 32),
+		gattCfgCmds:  make(chan controlwire.GattProbeConfigPayload, 8),
 	}
 }
 
@@ -279,6 +283,13 @@ func (c *mTLSControlClient) SendRSSIBatch(items []controlwire.RoamingRSSIItem) e
 	})
 }
 
+func (c *mTLSControlClient) SendBondingUpload(payload controlwire.BondingStatePayload) error {
+	return c.writeMsg(controlwire.AgentMessage{
+		Type:          controlwire.MsgBondingUpload,
+		BondingUpload: &payload,
+	})
+}
+
 func (c *mTLSControlClient) Directives() <-chan RouteDirective { return c.directives }
 func (c *mTLSControlClient) HotkeyConfigs() <-chan controlwire.HotkeyConfigPayload {
 	return c.hotkeys
@@ -289,8 +300,14 @@ func (c *mTLSControlClient) IdentityCommands() <-chan controlwire.ClusterIdentit
 func (c *mTLSControlClient) BondingCommands() <-chan controlwire.BondingStatePayload {
 	return c.bondingCmds
 }
+func (c *mTLSControlClient) BondingRequests() <-chan controlwire.BondingStateRequestPayload {
+	return c.bondingReqs
+}
 func (c *mTLSControlClient) APActionCommands() <-chan controlwire.RoamingAPActionPayload {
 	return c.apActionCmds
+}
+func (c *mTLSControlClient) GattProbeConfigs() <-chan controlwire.GattProbeConfigPayload {
+	return c.gattCfgCmds
 }
 
 func (c *mTLSControlClient) readLoop(ctx context.Context, conn *tls.Conn) {
@@ -359,10 +376,24 @@ func (c *mTLSControlClient) readLoop(ctx context.Context, conn *tls.Conn) {
 				default:
 				}
 			}
+		case controlwire.CmdBondingStateRequest:
+			if cmd.BondingStateReq != nil {
+				select {
+				case c.bondingReqs <- *cmd.BondingStateReq:
+				default:
+				}
+			}
 		case controlwire.CmdRoamingAPAction:
 			if cmd.RoamingAPAction != nil {
 				select {
 				case c.apActionCmds <- *cmd.RoamingAPAction:
+				default:
+				}
+			}
+		case controlwire.CmdGattProbeConfig:
+			if cmd.GattProbeConfig != nil {
+				select {
+				case c.gattCfgCmds <- *cmd.GattProbeConfig:
 				default:
 				}
 			}
@@ -437,8 +468,9 @@ type unifiedRuntime struct {
 	audioSig     string
 	activeOut    map[uint32]*outboundRoute
 	activeIn     map[uint32]*inboundRoute
-	srcEventCh   chan protocol.HIDEvent
-	stopCancel   context.CancelFunc
+	srcEventCh        chan protocol.HIDEvent
+	lastInjectErrUnix atomic.Int64
+	stopCancel        context.CancelFunc
 }
 
 // NewRuntime builds a unified ant-agent Runtime hosting both logical Worker and logical Client.
@@ -647,9 +679,23 @@ func (r *unifiedRuntime) Start(ctx context.Context) error {
 		r.logger.Info("discovered audio devices", "count", len(initialAudio))
 	}
 
-	// Probe local Bluetooth adapter identity/modification capabilities (zero external helper processes).
+	// Restore any previously applied cluster BLE identity (e.g., Linux VHCI proxy Public BD_ADDR)
+	// before probing capabilities and registering with antportd.
 	var btAdapterPtr *domain.BTAdapterCapability
 	if !r.opts.Config.MockHID {
+		if restoredCap, attempted, rerr := bluetooth.RestorePersistedIdentity(r.opts.Config.DataDir); attempted {
+			if rerr != nil {
+				r.logger.Warn("failed to restore persisted bluetooth cluster identity", "err", rerr)
+			} else {
+				r.logger.Info("restored persisted bluetooth cluster identity",
+					"active_addr", restoredCap.ActiveBDAddr,
+					"active_type", restoredCap.ActiveAddrType,
+					"public_method", restoredCap.PublicAddrMethod,
+					"proxy_active", restoredCap.ProxyActive,
+					"virt_hci", restoredCap.VirtualIndex,
+				)
+			}
+		}
 		cap := bluetooth.ProbeLocalAdapter(r.opts.Config.DataDir)
 		btAdapterPtr = &cap
 		r.logger.Info("probed bluetooth adapter capability",
@@ -657,8 +703,13 @@ func (r *unifiedRuntime) Start(ctx context.Context) error {
 			"name", cap.ControllerName,
 			"addr", cap.ActiveBDAddr,
 			"addr_type", cap.ActiveAddrType,
+			"mfg", cap.Manufacturer,
 			"can_static", cap.CanSetStaticAddr,
 			"can_public", cap.CanSetPublicAddr,
+			"public_method", cap.PublicAddrMethod,
+			"proxy_available", cap.ProxyAvailable,
+			"vendor_op", cap.VendorOpcode,
+			"reason", cap.Reason,
 		)
 	}
 
@@ -1153,7 +1204,13 @@ func (r *unifiedRuntime) handleIncomingFrame(ctx context.Context, peerNodeID str
 		if ev.Kind == protocol.HIDKindKey && ir.profile == domain.ModifierMacSwapCmdCtrl {
 			ev.UsageID = keymap.ApplyModifierProfile(ev.UsagePage, ev.UsageID, ir.profile)
 		}
-		_ = r.stateGuard.Apply(ev)
+		if err := r.stateGuard.Apply(ev); err != nil {
+			now := time.Now().Unix()
+			prev := r.lastInjectErrUnix.Load()
+			if now-prev >= 5 && r.lastInjectErrUnix.CompareAndSwap(prev, now) {
+				r.logger.Warn("HID sink inject failed (if running as Windows SYSTEM in Session 0, SendInput cannot target interactive desktop Session 1)", "err", err)
+			}
+		}
 	}
 }
 
@@ -1161,14 +1218,80 @@ func (r *unifiedRuntime) directiveLoop(ctx context.Context) {
 	var hkCh <-chan controlwire.HotkeyConfigPayload
 	var idCh <-chan controlwire.ClusterIdentitySetPayload
 	var bondCh <-chan controlwire.BondingStatePayload
+	var bondReqCh <-chan controlwire.BondingStateRequestPayload
 	var actCh <-chan controlwire.RoamingAPActionPayload
+	var gattCfgCh <-chan controlwire.GattProbeConfigPayload
 	var cc *mTLSControlClient
 	if client, ok := r.opts.Control.(*mTLSControlClient); ok {
 		cc = client
 		hkCh = client.HotkeyConfigs()
 		idCh = client.IdentityCommands()
 		bondCh = client.BondingCommands()
+		bondReqCh = client.BondingRequests()
 		actCh = client.APActionCommands()
+		gattCfgCh = client.GattProbeConfigs()
+	}
+	// Wire live inline RSSI / adv taps from the Pure Go VHCI proxy directly into antportd.
+	bluetooth.SetVHCIEventCallbacks(
+		func(mac string, addrType uint8, rssi int32, source string) {
+			if cc == nil {
+				return
+			}
+			nowMS := time.Now().UnixMilli()
+			if source == "le_adv" {
+				atStr := "public"
+				if addrType == bluetooth.MgmtAddrLERandom {
+					atStr = "random"
+				}
+				_ = cc.SendBidReport(controlwire.RoamingBidReportPayload{
+					DeviceID:       domain.RoamingDeviceIDForMAC(mac),
+					DeviceMAC:      mac,
+					AddrType:       atStr,
+					RssiDBm:        rssi,
+					ObservedUnixMS: nowMS,
+				})
+				return
+			}
+			_ = cc.SendRSSIBatch([]controlwire.RoamingRSSIItem{{
+				DeviceMAC:      mac,
+				RssiDBm:        rssi,
+				HasRSSI:        true,
+				ObservedUnixMS: nowMS,
+				Source:         source,
+			}})
+		},
+		func(entry bluetooth.ProxyConnEntry, connected bool) {
+			r.logger.Debug("VHCI proxy link event", "mac", entry.MAC, "handle", entry.Handle, "le", entry.IsLE, "connected", connected)
+		},
+	)
+	// On Windows, native Bluetooth APIs do not expose connected BLE RSSI, so periodically measure
+	// real over-the-air GATT read latency (ms) and loss rate (%) for connected BLE devices.
+	// Only probes within the configured active window after last input (default 180s) to preserve sleep.
+	if cc != nil && !r.opts.Config.MockHID {
+		hid.SetRawInputActivityHook(bluetooth.RecordInputActivity)
+		go bluetooth.StartGATTQualityLoop(ctx, func() []string {
+			r.mu.RLock()
+			defer r.mu.RUnlock()
+			out := make([]string, 0, len(r.btDevices))
+			for _, d := range r.btDevices {
+				if d.Connected && d.MAC != "" {
+					out = append(out, d.MAC)
+				}
+			}
+			return out
+		}, func(s bluetooth.GattQualitySample) {
+			_ = cc.SendRSSIBatch([]controlwire.RoamingRSSIItem{{
+				DeviceMAC:       s.DeviceMAC,
+				HasRSSI:         false,
+				GattRTTMS:       s.RTTMS,
+				GattLossPct:     s.LossPct,
+				GattProbeCount:  s.SampleCount,
+				HasGattQuality:  !s.Paused,
+				GattProbePaused: s.Paused,
+				ObservedUnixMS:  s.Observed.UnixMilli(),
+				Source:          "win_gatt_probe",
+			}})
+		})
 	}
 	for {
 		select {
@@ -1183,6 +1306,17 @@ func (r *unifiedRuntime) directiveLoop(ctx context.Context) {
 				_ = r.hotkey.SetEscapeHotkey(cfg.EscapeHotkey)
 			}
 			_ = r.hotkey.SetSlots(cfg.Slots)
+		case gcfg := <-gattCfgCh:
+			bluetooth.SetGattProbeConfig(bluetooth.GattProbeConfig{
+				Enabled:     gcfg.Enabled,
+				IntervalMS:  gcfg.IntervalMS,
+				IdleWindowS: gcfg.IdleWindowS,
+			})
+			r.logger.Info("updated GATT probe policy",
+				"enabled", gcfg.Enabled,
+				"interval_ms", gcfg.IntervalMS,
+				"idle_window_s", gcfg.IdleWindowS,
+			)
 		case cmd := <-idCh:
 			r.logger.Info("applying Bluetooth identity command", "addr", cmd.Addr, "addr_type", cmd.AddrType, "controller", cmd.ControllerIndex)
 			updatedCap, err := bluetooth.ApplyLocalIdentity(r.opts.Config.DataDir, cmd.ControllerIndex, cmd.Addr, cmd.AddrType)
@@ -1197,7 +1331,14 @@ func (r *unifiedRuntime) directiveLoop(ctx context.Context) {
 				res.Error = err.Error()
 				r.logger.Warn("Bluetooth identity change failed", "addr", cmd.Addr, "addr_type", cmd.AddrType, "err", err)
 			} else {
-				r.logger.Info("Bluetooth identity updated", "active_addr", updatedCap.ActiveBDAddr, "active_type", updatedCap.ActiveAddrType)
+				r.logger.Info("Bluetooth identity updated",
+					"active_addr", updatedCap.ActiveBDAddr,
+					"active_type", updatedCap.ActiveAddrType,
+					"public_method", updatedCap.PublicAddrMethod,
+					"proxy_active", updatedCap.ProxyActive,
+					"phys_hci", updatedCap.PhysicalIndex,
+					"virt_hci", updatedCap.VirtualIndex,
+				)
 			}
 			if cc != nil {
 				_ = cc.SendIdentityResult(res)
@@ -1206,7 +1347,34 @@ func (r *unifiedRuntime) directiveLoop(ctx context.Context) {
 			if err := bluetooth.SyncLocalBondingState(r.opts.Config.DataDir, bcmd.State); err != nil {
 				r.logger.Warn("bonding state sync failed", "device_id", bcmd.DeviceID, "err", err)
 			} else {
-				r.logger.Info("bonding state synced locally", "device_id", bcmd.DeviceID, "mac", bcmd.State.DeviceMAC)
+				r.logger.Info("bonding state synced locally",
+					"device_id", bcmd.DeviceID,
+					"mac", bcmd.State.DeviceMAC,
+					"addr_type", bcmd.State.AddressType,
+					"has_ltk", bcmd.State.LTKHex != "",
+					"has_irk", bcmd.State.IRKHex != "",
+				)
+			}
+		case breq := <-bondReqCh:
+			st, err := bluetooth.ReadLocalBondingState(breq.ClusterMAC, breq.DeviceMAC)
+			payload := controlwire.BondingStatePayload{DeviceID: breq.DeviceID, State: st}
+			if err != nil {
+				payload.Error = err.Error()
+				r.logger.Warn("auto read bonding state failed", "device_id", breq.DeviceID, "mac", breq.DeviceMAC, "err", err)
+			} else {
+				r.logger.Info("auto read bonding state succeeded; uploading to hub",
+					"device_id", breq.DeviceID,
+					"mac", breq.DeviceMAC,
+					"addr_type", st.AddressType,
+					"has_ltk", st.LTKHex != "",
+					"has_irk", st.IRKHex != "",
+					"ediv", st.EDIV,
+					"erand", st.ERand,
+					"auth", st.Authenticated,
+				)
+			}
+			if cc != nil {
+				_ = cc.SendBondingUpload(payload)
 			}
 		case acmd := <-actCh:
 			if err := bluetooth.ExecuteAPAction(r.opts.Config.DataDir, acmd, func(deviceID, mac, addrType string, rssi int32) {
@@ -1305,6 +1473,7 @@ func (r *unifiedRuntime) Stop(ctx context.Context) error {
 	if r.opts.HIDSink != nil {
 		_ = r.opts.HIDSink.Close()
 	}
+	bluetooth.StopActiveVHCIProxy()
 	_ = r.opts.Transport.Close()
 	_ = r.opts.Control.Close()
 	return nil

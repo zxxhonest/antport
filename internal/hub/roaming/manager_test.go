@@ -266,9 +266,13 @@ func TestRoaming_Pool_Dedup_ConsumerSwitching_And_Handover(t *testing.T) {
 		t.Fatalf("expected empty consumer bindings after release, got %+v", dev.ConsumerBindings)
 	}
 
-	// Real device handover to an AP without physical connection must return ErrHandoverNotReady in M3.1.
-	if _, err := mgr.HandoverDevice(ctx, dev.DeviceID, "freegate", "manual"); err == nil {
-		t.Fatalf("expected ErrHandoverNotReady when handing over real device to unattached AP in M3.1")
+	// Real device handover to an online AP without physical connection initiates M3.2 RF handover (HANDING_OVER).
+	hoDev, err := mgr.HandoverDevice(ctx, dev.DeviceID, "freegate", "manual")
+	if err != nil {
+		t.Fatalf("HandoverDevice to online AP: %v", err)
+	}
+	if hoDev.State != domain.RoamingStateHandingOver || hoDev.PendingAPNodeID != "freegate" {
+		t.Fatalf("expected HANDING_OVER pending freegate, got state=%s pending=%s", hoDev.State, hoDev.PendingAPNodeID)
 	}
 
 	// 4. Persistence check: reload manager from repo and confirm roaming device survived.
@@ -441,13 +445,18 @@ func TestRoaming_HTTP_API_Dedup_And_Switch(t *testing.T) {
 		t.Fatalf("expected freegate assigned, got %+v", assigned.ConsumerBindings)
 	}
 
-	// 6. Real device handover to unconnected AP returns 409 Conflict cleanly.
+	// 6. Real device handover to online unconnected AP returns 202 Accepted (HANDING_OVER + hint).
 	hoBody, _ := json.Marshal(map[string]string{"target_ap_node_id": "freegate"})
 	r3, err := http.Post(baseURL+"/api/v1/roaming/devices/"+dev.DeviceID+"/handover", "application/json", bytes.NewReader(hoBody))
-	if err != nil || r3.StatusCode != http.StatusConflict {
-		t.Fatalf("expected 409 Conflict for unconnected real AP handover, got %v err=%v", r3, err)
+	if err != nil || r3.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted for M3.2 real AP handover initiation, got %v err=%v", r3, err)
 	}
+	var hoResp domain.RoamingDevice
+	_ = json.NewDecoder(r3.Body).Decode(&hoResp)
 	r3.Body.Close()
+	if hoResp.State != domain.RoamingStateHandingOver || hoResp.PendingAPNodeID != "freegate" {
+		t.Fatalf("expected HANDING_OVER pending freegate, got %+v", hoResp)
+	}
 
 	// 7. DELETE /api/v1/roaming/devices/{id} restores V99 5.0 under pc-win.
 	delReq, _ := http.NewRequest(http.MethodDelete, baseURL+"/api/v1/roaming/devices/"+dev.DeviceID, nil)
@@ -508,17 +517,19 @@ func findNode(t *testing.T, nodes []domain.AgentNode, id string) domain.AgentNod
 }
 
 type fakeAPDispatcher struct {
-	mu      sync.Mutex
-	idCmds  map[string][]controlwire.ClusterIdentitySetPayload
-	bonds   map[string][]controlwire.BondingStatePayload
-	actions map[string][]controlwire.RoamingAPActionPayload
+	mu       sync.Mutex
+	idCmds   map[string][]controlwire.ClusterIdentitySetPayload
+	bonds    map[string][]controlwire.BondingStatePayload
+	bondReqs map[string][]controlwire.BondingStateRequestPayload
+	actions  map[string][]controlwire.RoamingAPActionPayload
 }
 
 func newFakeAPDispatcher() *fakeAPDispatcher {
 	return &fakeAPDispatcher{
-		idCmds:  make(map[string][]controlwire.ClusterIdentitySetPayload),
-		bonds:   make(map[string][]controlwire.BondingStatePayload),
-		actions: make(map[string][]controlwire.RoamingAPActionPayload),
+		idCmds:   make(map[string][]controlwire.ClusterIdentitySetPayload),
+		bonds:    make(map[string][]controlwire.BondingStatePayload),
+		bondReqs: make(map[string][]controlwire.BondingStateRequestPayload),
+		actions:  make(map[string][]controlwire.RoamingAPActionPayload),
 	}
 }
 
@@ -535,6 +546,14 @@ func (f *fakeAPDispatcher) SendBondingSync(ctx context.Context, nodeID string, p
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.bonds[nodeID] = append(f.bonds[nodeID], payload)
+	return nil
+}
+
+func (f *fakeAPDispatcher) SendBondingRequest(ctx context.Context, nodeID string, req controlwire.BondingStateRequestPayload) error {
+	_ = ctx
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.bondReqs[nodeID] = append(f.bondReqs[nodeID], req)
 	return nil
 }
 
@@ -660,6 +679,30 @@ func TestM32_Vault_IdentityCommands_And_ClusterFormation(t *testing.T) {
 	if len(disp.idCmds["ap-study"]) != 2 || disp.idCmds["ap-study"][1].AddrType != "public" {
 		t.Fatalf("expected second command to be public addr, got %+v", disp.idCmds["ap-study"])
 	}
+
+	// Regression check: ApplyClusterIdentity with public addr in auto mode MUST persist public + anchor_public_clone.
+	if _, err := mgr.ApplyClusterIdentity(ctx, nil, "AA:BB:CC:11:22:33", "public"); err != nil {
+		t.Fatalf("ApplyClusterIdentity public: %v", err)
+	}
+	persistedCfg := mgr.GetConfig()
+	if persistedCfg.BLEPolicy.AddrType != "public" || persistedCfg.BLEPolicy.ResolvedMode != domain.RoamingModeAnchorPublic {
+		t.Fatalf("expected public + anchor_public_clone preserved, got %+v", persistedCfg.BLEPolicy)
+	}
+
+	// Regression check: onboarding a BLE peripheral MUST NOT copy AP cluster's "public" addr_type into peripheral bonding state.
+	onb, err := mgr.OnboardDevice(ctx, roaming.OnboardRequest{
+		DeviceMAC: "F4:EE:25:4E:47:6D",
+		Name:      "V99 5.0",
+		Category:  "keyboard",
+		Track:     domain.RoamingTrackBLE,
+		Simulated: true,
+	})
+	if err != nil {
+		t.Fatalf("OnboardDevice regression: %v", err)
+	}
+	if onb.BLEBondingState != nil && onb.BLEBondingState.AddrType == "public" {
+		t.Fatalf("peripheral bonding addr_type must not inherit cluster AP public addr_type: %+v", onb.BLEBondingState)
+	}
 }
 
 func TestM32_BLE_BiddingStateMachine_WinnerAndFallback(t *testing.T) {
@@ -748,5 +791,251 @@ func TestM32_BLE_BiddingStateMachine_WinnerAndFallback(t *testing.T) {
 	disp.mu.Unlock()
 	if lastAction != "UNBLOCK" {
 		t.Fatalf("expected UNBLOCK fallback action on ap-3, got %s", lastAction)
+	}
+}
+
+func TestAutoBondingSync_RequestUploadAndFanOut(t *testing.T) {
+	ctx := context.Background()
+	vault, _ := roaming.NewBondingVault(t.TempDir())
+	repo, _ := store.NewFileRepository(filepath.Join(t.TempDir(), "hub"))
+	defer repo.Close()
+	reg := registry.NewMemoryRegistry(repo)
+	disp := newFakeAPDispatcher()
+	mgr := roaming.NewManager(roaming.Options{
+		Registry:     reg,
+		Repo:         repo,
+		APDispatcher: disp,
+		Vault:        vault,
+	})
+
+	_ = reg.RegisterAgent(ctx, domain.AgentNode{
+		NodeID: "ap-a",
+		Name:   "AP-A",
+		OSType: domain.OSLinux,
+		BluetoothDevices: []domain.BTDeviceInfo{
+			{MAC: "F4:EE:25:4E:46:6D", Name: "V99 5.0", Category: "keyboard", Connected: true, Paired: true, EndpointID: "ap-a/worker/bt1"},
+		},
+	})
+	_ = reg.RegisterAgent(ctx, domain.AgentNode{NodeID: "ap-b", Name: "AP-B", OSType: domain.OSLinux})
+
+	dev, err := mgr.OnboardDevice(ctx, roaming.OnboardRequest{
+		DeviceMAC: "F4:EE:25:4E:46:6D",
+		Name:      "V99 5.0",
+		Category:  "keyboard",
+		Track:     domain.RoamingTrackBLE,
+	})
+	if err != nil {
+		t.Fatalf("OnboardDevice: %v", err)
+	}
+
+	// OnboardDevice automatically triggers RequestAutoSyncBonding on ap-a.
+	time.Sleep(80 * time.Millisecond)
+	disp.mu.Lock()
+	reqCount := len(disp.bondReqs["ap-a"])
+	disp.mu.Unlock()
+	if reqCount != 1 {
+		t.Fatalf("expected automatic BONDING_STATE_REQUEST sent to ap-a, got %d", reqCount)
+	}
+
+	// Simulate ap-a uploading extracted pairing info -> hub encrypts & fans out ONLY to ap-b.
+	mgr.HandleBondingUpload(ctx, "ap-a", controlwire.BondingStatePayload{
+		DeviceID: dev.DeviceID,
+		State: domain.BondingState{
+			DeviceMAC:   dev.DeviceMAC,
+			AddressType: "random",
+			LTKHex:      "00112233445566778899AABBCCDDEEFF",
+			IRKHex:      "FFEEDDCCBBAA99887766554433221100",
+		},
+	})
+	disp.mu.Lock()
+	syncToB := len(disp.bonds["ap-b"])
+	syncToA := len(disp.bonds["ap-a"])
+	disp.mu.Unlock()
+	if syncToB != 1 || syncToA != 0 {
+		t.Fatalf("expected fan-out to ap-b only (ap-b=%d ap-a=%d)", syncToB, syncToA)
+	}
+	after, _ := mgr.GetDevice(dev.DeviceID)
+	if after.BondingSyncStatus != "SYNCED" {
+		t.Fatalf("expected SYNCED status, got %s (err=%s)", after.BondingSyncStatus, after.BondingSyncError)
+	}
+
+	// Error upload surfaces honest human-readable failure message.
+	mgr.HandleBondingUpload(ctx, "ap-a", controlwire.BondingStatePayload{
+		DeviceID: dev.DeviceID,
+		Error:    "Windows 需要以 SYSTEM 系统服务运行 ant-agent",
+	})
+	afterErr, _ := mgr.GetDevice(dev.DeviceID)
+	if afterErr.BondingSyncStatus != "FAILED" || afterErr.BondingSyncError == "" {
+		t.Fatalf("expected FAILED status with error, got %+v", afterErr)
+	}
+
+	// PushCachedBonding re-pushes the vaulted key to all online APs without re-reading ap-a.
+	if err := mgr.PushCachedBonding(ctx, dev.DeviceID); err != nil {
+		t.Fatalf("PushCachedBonding: %v", err)
+	}
+	disp.mu.Lock()
+	pushedA := len(disp.bonds["ap-a"])
+	pushedB := len(disp.bonds["ap-b"])
+	disp.mu.Unlock()
+	if pushedA != 1 || pushedB != 2 {
+		t.Fatalf("expected vaulted key pushed to both APs (ap-a=%d ap-b=%d)", pushedA, pushedB)
+	}
+	afterPush, _ := mgr.GetDevice(dev.DeviceID)
+	if afterPush.BondingSyncStatus != "SYNCED" || afterPush.BondingSyncError != "" {
+		t.Fatalf("expected SYNCED with cleared error after PushCachedBonding, got %+v", afterPush)
+	}
+
+	// Remove and re-add the same MAC: existing vaulted key must be preserved, marked SYNCED,
+	// and MUST NOT trigger another automatic BONDING_STATE_REQUEST.
+	disp.mu.Lock()
+	reqsBefore := len(disp.bondReqs["ap-a"])
+	disp.mu.Unlock()
+	if err := mgr.RemoveDevice(ctx, dev.DeviceID); err != nil {
+		t.Fatalf("RemoveDevice: %v", err)
+	}
+	readded, err := mgr.OnboardDevice(ctx, roaming.OnboardRequest{
+		DeviceMAC: "F4:EE:25:4E:46:6D",
+		Name:      "V99 5.0",
+		Category:  "keyboard",
+		Track:     domain.RoamingTrackBLE,
+	})
+	if err != nil {
+		t.Fatalf("re-OnboardDevice: %v", err)
+	}
+	if readded.BondingSyncStatus != "SYNCED" {
+		t.Fatalf("expected SYNCED immediately on re-add, got %s", readded.BondingSyncStatus)
+	}
+	for _, ap := range readded.SupportedAPs {
+		if !ap.KeySynced {
+			t.Fatalf("expected ap %s KeySynced=true on re-add, got %+v", ap.NodeID, readded.SupportedAPs)
+		}
+	}
+	if readded.BLEBondingState == nil || readded.BLEBondingState.AddrType != "random" {
+		t.Fatalf("expected cached addr_type=random restored on re-add, got %+v", readded.BLEBondingState)
+	}
+	time.Sleep(80 * time.Millisecond)
+	disp.mu.Lock()
+	reqsAfter := len(disp.bondReqs["ap-a"])
+	disp.mu.Unlock()
+	if reqsAfter != reqsBefore {
+		t.Fatalf("expected no duplicate auto bonding request on re-add (before=%d after=%d)", reqsBefore, reqsAfter)
+	}
+}
+
+func TestHandover_DispatchesDisconnectAndBlockToWindowsAP(t *testing.T) {
+	ctx := context.Background()
+	repo, _ := store.NewFileRepository(filepath.Join(t.TempDir(), "hub"))
+	defer repo.Close()
+	reg := registry.NewMemoryRegistry(repo)
+	disp := newFakeAPDispatcher()
+	mgr := roaming.NewManager(roaming.Options{
+		Registry:     reg,
+		Repo:         repo,
+		APDispatcher: disp,
+	})
+
+	_ = reg.RegisterAgent(ctx, domain.AgentNode{
+		NodeID: "pc-win",
+		Name:   "PC-WIN",
+		OSType: domain.OSWindows,
+		BluetoothDevices: []domain.BTDeviceInfo{
+			{MAC: "F4:EE:25:4E:48:6D", Name: "V99 5.0", Category: "keyboard", Connected: true, Paired: true, EndpointID: "pc-win/worker/bt1"},
+		},
+	})
+	_ = reg.RegisterAgent(ctx, domain.AgentNode{
+		NodeID: "freegate",
+		Name:   "freegate",
+		OSType: domain.OSLinux,
+	})
+
+	dev, err := mgr.OnboardDevice(ctx, roaming.OnboardRequest{
+		DeviceMAC: "F4:EE:25:4E:48:6D",
+		Name:      "V99 5.0",
+		Category:  "keyboard",
+		Track:     domain.RoamingTrackBLE,
+	})
+	if err != nil {
+		t.Fatalf("OnboardDevice: %v", err)
+	}
+	ho, err := mgr.HandoverDevice(ctx, dev.DeviceID, "freegate", "manual")
+	if err != nil {
+		t.Fatalf("HandoverDevice: %v", err)
+	}
+	if ho.State != domain.RoamingStateHandingOver || ho.PendingAPNodeID != "freegate" {
+		t.Fatalf("expected HANDING_OVER pending freegate, got %+v", ho)
+	}
+	disp.mu.Lock()
+	winActs := append([]controlwire.RoamingAPActionPayload(nil), disp.actions["pc-win"]...)
+	linuxActs := append([]controlwire.RoamingAPActionPayload(nil), disp.actions["freegate"]...)
+	disp.mu.Unlock()
+	if len(winActs) != 1 || winActs[0].Action != "DISCONNECT_AND_BLOCK" {
+		t.Fatalf("expected DISCONNECT_AND_BLOCK dispatched to Windows pc-win, got %+v", winActs)
+	}
+	if len(linuxActs) != 1 || linuxActs[0].Action != "CONNECT_DEVICE" {
+		t.Fatalf("expected direct CONNECT_DEVICE (no blocking PREHEAT_SCAN) on freegate, got %+v", linuxActs)
+	}
+
+	// Simulate two back-to-back node events reporting freegate connected; handover finalization
+	// must be deduplicated so only one route is created (avoiding SetDeviceGrab EBUSY).
+	_ = reg.RegisterAgent(ctx, domain.AgentNode{
+		NodeID: "freegate",
+		Name:   "freegate",
+		OSType: domain.OSLinux,
+		Endpoints: []domain.Endpoint{
+			{
+				EndpointID:  "freegate/worker/bt_f4ee254e486d",
+				NodeID:      "freegate",
+				DeviceID:    "bt_f4ee254e486d",
+				Name:        "V99 5.0",
+				LogicalRole: domain.RoleWorker,
+				MediaType:   domain.MediaHID,
+				Direction:   domain.DirectionSource,
+				Transport:   "BT_HID",
+				State:       "IDLE",
+				Metadata:    map[string]string{"mac": "F4:EE:25:4E:48:6D", "category": "keyboard"},
+			},
+		},
+		BluetoothDevices: []domain.BTDeviceInfo{
+			{MAC: "F4:EE:25:4E:48:6D", Name: "V99 5.0", Category: "keyboard", Connected: true, Paired: true, EndpointID: "freegate/worker/bt_f4ee254e486d"},
+		},
+	})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mgr.HandleNodeEvent(ctx, registry.TopologyEvent{Type: "node.updated", NodeID: "freegate"})
+		}()
+	}
+	wg.Wait()
+	time.Sleep(80 * time.Millisecond)
+	finalDev, _ := mgr.GetDevice(dev.DeviceID)
+	if finalDev.ActiveAPNodeID != "freegate" || finalDev.PendingAPNodeID != "" || finalDev.State != domain.RoamingStateConnected {
+		t.Fatalf("expected finalized handover to freegate, got %+v", finalDev)
+	}
+
+	// GATT quality observations from Windows must NOT fake HasRSSI / RssiDBm.
+	if _, err := mgr.IngestRSSI(ctx, []roaming.RssiObservation{{
+		NodeID:         "pc-win",
+		DeviceMAC:      dev.DeviceMAC,
+		HasRSSI:        false,
+		HasGattQuality: true,
+		GattRTTMS:      28.4,
+		GattLossPct:    5.0,
+		GattProbeCount: 20,
+		Observed:       time.Now().UTC(),
+	}}); err != nil {
+		t.Fatalf("IngestRSSI gatt quality: %v", err)
+	}
+	afterGatt, _ := mgr.GetDevice(dev.DeviceID)
+	for _, ap := range afterGatt.SupportedAPs {
+		if ap.NodeID == "pc-win" {
+			if ap.HasRSSI {
+				t.Fatalf("Windows GATT probe must not set HasRSSI=true: %+v", ap)
+			}
+			if !ap.HasGattQuality || ap.GattRTTMS != 28.4 || ap.GattLossPct != 5.0 || ap.GattProbeCount != 20 {
+				t.Fatalf("unexpected GATT quality fields on pc-win: %+v", ap)
+			}
+		}
 	}
 }

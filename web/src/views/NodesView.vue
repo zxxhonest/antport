@@ -235,7 +235,13 @@ async function promoteToRoaming(dev: BTDeviceDTO, ownerNodeId: string): Promise<
                 Static Random：{{ n.bt_adapter.can_set_static_addr ? '支持' : '不支持' }}
               </span>
               <span class="badge" :class="n.bt_adapter.can_set_public_addr ? 'badge-ok' : 'badge-off'">
-                Public 地址：{{ n.bt_adapter.can_set_public_addr ? '支持' : '不支持' }}
+                Public 地址：{{ n.bt_adapter.can_set_public_addr ? (n.bt_adapter.public_addr_method === 'vhci_proxy' ? '支持 (VHCI 代理)' : '支持 (原生)') : '不支持' }}
+              </span>
+              <span v-if="n.bt_adapter.proxy_active" class="badge badge-accent">
+                代理运行中 hci{{ n.bt_adapter.physical_index ?? 0 }} → hci{{ n.bt_adapter.virtual_index ?? 1 }}<template v-if="n.bt_adapter.vendor_opcode"> ({{ n.bt_adapter.vendor_opcode }})</template>
+              </span>
+              <span v-else-if="n.bt_adapter.proxy_available && n.bt_adapter.vendor_opcode" class="badge badge-off">
+                {{ n.bt_adapter.vendor_opcode }}
               </span>
               <span v-if="n.bt_adapter.available" class="badge badge-accent">
                 当前：{{ n.bt_adapter.active_addr_type || 'public' }}

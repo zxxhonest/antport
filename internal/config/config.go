@@ -106,6 +106,8 @@ type AgentConfig struct {
 	EnableHIDSource       bool          `json:"enable_hid_source" yaml:"enable_hid_source"`
 	EnableHIDSink         bool          `json:"enable_hid_sink" yaml:"enable_hid_sink"`
 	IncludeVirtual        bool          `json:"include_virtual" yaml:"include_virtual"`
+	VHCIProxyMode         string        `json:"vhci_proxy_mode" yaml:"vhci_proxy_mode"` // "auto" | "off"
+	VHCIVendorOpcode      string        `json:"vhci_vendor_opcode" yaml:"vhci_vendor_opcode"`
 	MockHID               bool          `json:"mock_hid" yaml:"mock_hid"`
 	EscapeHotkey          string        `json:"escape_hotkey" yaml:"escape_hotkey"`
 	DeadManTimeout        time.Duration `json:"deadman_timeout" yaml:"deadman_timeout"`
@@ -128,6 +130,7 @@ func DefaultAgentConfig() AgentConfig {
 		MDNSEnabled:           true,
 		EnableHIDSource:       true,
 		EnableHIDSink:         true,
+		VHCIProxyMode:         "auto",
 		EscapeHotkey:          "RShift+RShift",
 		DeadManTimeout:        1500 * time.Millisecond,
 		StateGuardTimeout:     500 * time.Millisecond,
