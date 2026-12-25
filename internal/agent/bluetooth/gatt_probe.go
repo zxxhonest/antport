@@ -25,9 +25,34 @@ type GattProbeConfig struct {
 var (
 	gattCfgMu   sync.RWMutex
 	gattCfg     = GattProbeConfig{Enabled: true, IntervalMS: defaultGattProbeIntervalMS, IdleWindowS: defaultGattIdleWindowS}
-	gattActMu   sync.RWMutex
-	gattLastAct = make(map[string]time.Time)
+	gattActMu      sync.RWMutex
+	gattLastAct    = make(map[string]time.Time)
+	bleSerialMu    sync.RWMutex
+	bleSerialCache = make(map[string]string) // normalized MAC -> normalized serial ("" if probed & absent/placeholder)
+	bleSerialTried = make(map[string]bool)
 )
+
+func getCachedBLESerial(mac string) string {
+	norm := domain.NormalizeMAC(mac)
+	bleSerialMu.RLock()
+	defer bleSerialMu.RUnlock()
+	return bleSerialCache[norm]
+}
+
+func isBLESerialTried(mac string) bool {
+	norm := domain.NormalizeMAC(mac)
+	bleSerialMu.RLock()
+	defer bleSerialMu.RUnlock()
+	return bleSerialTried[norm]
+}
+
+func setCachedBLESerial(mac, serial string) {
+	norm := domain.NormalizeMAC(mac)
+	bleSerialMu.Lock()
+	bleSerialTried[norm] = true
+	bleSerialCache[norm] = domain.NormalizeSerialNumber(serial)
+	bleSerialMu.Unlock()
+}
 
 // SetGattProbeConfig updates the runtime GATT probe policy safely.
 func SetGattProbeConfig(cfg GattProbeConfig) {

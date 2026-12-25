@@ -152,6 +152,20 @@ func StartGATTQualityLoop(ctx context.Context, getTargets func() []string, onSam
 					delete(pausedReported, mac)
 					loggedOnce[mac] = false
 				}
+				// Read DIS Serial Number (0x180A / 0x2A25) at most once per active device so we
+				// can promote stable DeviceID to Tier 1 ("serial") without extra battery drain.
+				if !isBLESerialTried(mac) {
+					sn, snErr := readWindowsDISSerialOnce(mac)
+					normSN := domain.NormalizeSerialNumber(sn)
+					setCachedBLESerial(mac, normSN)
+					if normSN != "" {
+						slog.Info("windows GATT DIS serial discovered", "mac", mac, "serial", normSN)
+					} else if snErr != nil {
+						slog.Debug("windows GATT DIS serial unavailable", "mac", mac, "err", snErr)
+					} else {
+						slog.Info("windows GATT DIS serial empty or placeholder; using VID:PID model fingerprint", "mac", mac, "raw_serial", sn)
+					}
+				}
 				rttMS, svcUUID, charUUID, err := probeWindowsGATTOnce(mac)
 				if ctx.Err() != nil {
 					return
@@ -437,6 +451,68 @@ func readBestReadableCharRTT(hSvc syscall.Handle) (float64, string, error) {
 		return elapsedMS, fmt.Sprintf("0x%04X", target.CharacteristicUuid.shortID()), fmt.Errorf("GATT read failed: hr=0x%08x", hr)
 	}
 	return elapsedMS, fmt.Sprintf("0x%04X", target.CharacteristicUuid.shortID()), nil
+}
+
+func readWindowsDISSerialOnce(normMAC string) (string, error) {
+	paths := findBLEGATTServiceInterfaces(normMAC)
+	var disPath string
+	for _, p := range paths {
+		if strings.Contains(strings.ToUpper(p), "{0000180A-0000-1000-8000-00805F9B34FB}") {
+			disPath = p
+			break
+		}
+	}
+	if disPath == "" {
+		return "", errors.New("no DIS (0x180A) service interface")
+	}
+	hSvc, err := openGATTInterfaceHandle(disPath)
+	if err != nil {
+		return "", err
+	}
+	defer syscall.CloseHandle(hSvc)
+
+	var count uint16
+	r1, _, _ := procBluetoothGATTGetCharacteristics.Call(uintptr(hSvc), 0, 0, 0, uintptr(unsafe.Pointer(&count)), 0)
+	if (uint32(r1) != 0 && uint32(r1) != hresultMoreData) || count == 0 {
+		return "", fmt.Errorf("DIS get characteristics size failed: hr=0x%08x", uint32(r1))
+	}
+	chars := make([]bthLeGattCharacteristic, count)
+	var actual uint16
+	r1, _, _ = procBluetoothGATTGetCharacteristics.Call(uintptr(hSvc), 0, uintptr(count), uintptr(unsafe.Pointer(&chars[0])), uintptr(unsafe.Pointer(&actual)), 0)
+	if uint32(r1) != 0 || actual == 0 {
+		return "", fmt.Errorf("DIS get characteristics failed: hr=0x%08x", uint32(r1))
+	}
+	for i := 0; i < int(actual); i++ {
+		if chars[i].IsReadable == 0 || chars[i].CharacteristicUuid.shortID() != 0x2A25 {
+			continue
+		}
+		target := chars[i]
+		buf := make([]byte, 128)
+		var reqSize uint16
+		r1, _, _ = procBluetoothGATTGetCharValue.Call(
+			uintptr(hSvc),
+			uintptr(unsafe.Pointer(&target)),
+			uintptr(len(buf)),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&reqSize)),
+			uintptr(bthGattFlagForceReadFromDevice),
+		)
+		if uint32(r1) != 0 {
+			return "", fmt.Errorf("read 0x2A25 failed: hr=0x%08x", uint32(r1))
+		}
+		if len(buf) < 4 {
+			return "", nil
+		}
+		sz := int(binary.LittleEndian.Uint32(buf[0:4]))
+		if sz <= 0 {
+			return "", nil
+		}
+		if 4+sz > len(buf) {
+			sz = len(buf) - 4
+		}
+		return strings.TrimRight(string(buf[4:4+sz]), "\x00 \t\r\n"), nil
+	}
+	return "", errors.New("DIS does not expose readable 0x2A25 Serial Number")
 }
 
 func extractServiceUUIDLabel(path string) string {

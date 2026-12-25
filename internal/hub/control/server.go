@@ -525,7 +525,7 @@ func (s *hubControlServer) handleControlStream(ctx context.Context, conn *tls.Co
 						if it.ObservedUnixMS > 0 {
 							ts = time.UnixMilli(it.ObservedUnixMS).UTC()
 						}
-						hasRSSI := it.HasRSSI || !it.HasGattQuality
+						hasRSSI := it.HasRSSI || (!it.HasGattQuality && !it.GattProbePaused)
 						obs = append(obs, roaming.RssiObservation{
 							NodeID:          nodeID,
 							DeviceMAC:       it.DeviceMAC,

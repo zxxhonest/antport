@@ -252,7 +252,7 @@ export const useTopologyStore = defineStore('topology', () => {
           if (!dev) continue
           const ap = dev.supported_aps.find((a) => a.node_id === t.node_id)
           if (!ap) continue
-          if (t.has_rssi ?? !t.has_gatt_quality) {
+          if (t.has_rssi ?? (!t.has_gatt_quality && !t.gatt_probe_paused)) {
             ap.rssi_dbm = t.rssi_dbm
             ap.filtered_rssi_dbm = t.filtered_rssi_dbm
             ap.has_rssi = true
@@ -267,6 +267,7 @@ export const useTopologyStore = defineStore('topology', () => {
           if (t.gatt_probe_paused) {
             ap.has_gatt_quality = false
             ap.gatt_probe_paused = true
+            if (t.has_rssi === false) ap.has_rssi = false
           }
           if (t.last_seen_at) ap.last_seen_at = t.last_seen_at
         }

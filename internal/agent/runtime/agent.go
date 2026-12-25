@@ -81,11 +81,13 @@ type mTLSControlClient struct {
 	bondingReqs   chan controlwire.BondingStateRequestPayload
 	apActionCmds  chan controlwire.RoamingAPActionPayload
 	gattCfgCmds   chan controlwire.GattProbeConfigPayload
+	disconnectCh  chan struct{}
 
-	mu      sync.Mutex
-	conn    *tls.Conn
-	writeMu sync.Mutex
-	closed  atomic.Bool
+	mu        sync.Mutex
+	conn      *tls.Conn
+	connected atomic.Bool
+	writeMu   sync.Mutex
+	closed    atomic.Bool
 }
 
 // NewControlClient builds a ControlClient speaking mTLS controlwire to antportd.
@@ -103,6 +105,7 @@ func NewControlClient(identity security.AgentIdentityProvider, logger *slog.Logg
 		bondingReqs:  make(chan controlwire.BondingStateRequestPayload, 16),
 		apActionCmds: make(chan controlwire.RoamingAPActionPayload, 32),
 		gattCfgCmds:  make(chan controlwire.GattProbeConfigPayload, 8),
+		disconnectCh: make(chan struct{}, 1),
 	}
 }
 
@@ -131,7 +134,13 @@ func (c *mTLSControlClient) Connect(ctx context.Context, hubAddr string) error {
 		_ = c.conn.Close()
 	}
 	c.conn = tlsConn
+	c.connected.Store(true)
 	c.mu.Unlock()
+	// Drain any stale disconnect signal from a previous connection.
+	select {
+	case <-c.disconnectCh:
+	default:
+	}
 
 	go c.readLoop(ctx, tlsConn)
 	return nil
@@ -309,6 +318,9 @@ func (c *mTLSControlClient) APActionCommands() <-chan controlwire.RoamingAPActio
 func (c *mTLSControlClient) GattProbeConfigs() <-chan controlwire.GattProbeConfigPayload {
 	return c.gattCfgCmds
 }
+func (c *mTLSControlClient) DisconnectEvents() <-chan struct{} {
+	return c.disconnectCh
+}
 
 func (c *mTLSControlClient) readLoop(ctx context.Context, conn *tls.Conn) {
 	defer func() {
@@ -316,6 +328,13 @@ func (c *mTLSControlClient) readLoop(ctx context.Context, conn *tls.Conn) {
 		c.mu.Lock()
 		if c.conn == conn {
 			c.conn = nil
+			c.connected.Store(false)
+			if !c.closed.Load() {
+				select {
+				case c.disconnectCh <- struct{}{}:
+				default:
+				}
+			}
 		}
 		c.mu.Unlock()
 	}()
@@ -713,16 +732,32 @@ func (r *unifiedRuntime) Start(ctx context.Context) error {
 		)
 	}
 
-	// Connect to antportd Hub control plane.
-	if err := r.opts.Control.Connect(runCtx, r.opts.Config.HubAddress); err != nil {
-		r.logger.Error("initial hub connect failed", "hub", r.opts.Config.HubAddress, "err", err)
-		return err
+	// Connect to antportd Hub control plane (try once immediately so callers/tests get instant
+	// registration when Hub is already up; otherwise keep retrying in background until connected,
+	// and automatically reconnect whenever the control stream drops).
+	connectedNow := false
+	if err := r.connectAndRegisterOnce(runCtx, addrs, btAdapterPtr); err != nil {
+		r.logger.Warn("antportd hub unreachable at startup; will keep retrying until connected",
+			"hub", r.opts.Config.HubAddress,
+			"err", err,
+		)
+	} else {
+		connectedNow = true
 	}
+
+	go r.directiveLoop(runCtx)
+	go r.heartbeatLoop(runCtx)
+	go r.btScanLoop(runCtx)
+	go r.hubSessionLoop(runCtx, addrs, connectedNow)
+	return nil
+}
+
+func (r *unifiedRuntime) buildNodeSnapshot(addrs []string, btAdapterPtr *domain.BTAdapterCapability) domain.AgentNode {
 	r.mu.RLock()
 	btSnapshot := append([]domain.BTDeviceInfo(nil), r.btDevices...)
 	audSnapshot := append([]domain.AudioDeviceInfo(nil), r.audioDevices...)
 	r.mu.RUnlock()
-	node := domain.AgentNode{
+	return domain.AgentNode{
 		NodeID:           r.opts.Identity.NodeID,
 		Name:             r.opts.Config.NodeName,
 		OSType:           domain.OSType(runtime.GOOS),
@@ -734,14 +769,97 @@ func (r *unifiedRuntime) Start(ctx context.Context) error {
 		AudioDevices:     audSnapshot,
 		BTAdapter:        btAdapterPtr,
 	}
-	if err := r.opts.Control.Register(runCtx, node); err != nil {
+}
+
+func (r *unifiedRuntime) connectAndRegisterOnce(ctx context.Context, addrs []string, btAdapterPtr *domain.BTAdapterCapability) error {
+	if err := r.opts.Control.Connect(ctx, r.opts.Config.HubAddress); err != nil {
 		return err
 	}
-
-	go r.directiveLoop(runCtx)
-	go r.heartbeatLoop(runCtx)
-	go r.btScanLoop(runCtx)
+	node := r.buildNodeSnapshot(addrs, btAdapterPtr)
+	if err := r.opts.Control.Register(ctx, node); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (r *unifiedRuntime) hubSessionLoop(ctx context.Context, addrs []string, connected bool) {
+	type disconnectNotifier interface {
+		DisconnectEvents() <-chan struct{}
+	}
+	var discCh <-chan struct{}
+	if dn, ok := r.opts.Control.(disconnectNotifier); ok {
+		discCh = dn.DisconnectEvents()
+	}
+
+	const (
+		minBackoff = 1 * time.Second
+		maxBackoff = 5 * time.Second
+	)
+	backoff := minBackoff
+	attempt := 0
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if connected {
+			if discCh == nil {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-discCh:
+				r.logger.Warn("control connection to antportd lost; reconnecting", "hub", r.opts.Config.HubAddress)
+				connected = false
+				backoff = minBackoff
+				attempt = 0
+			}
+		}
+
+		// Re-probe adapter state fresh on each reconnect attempt.
+		var btAdapterPtr *domain.BTAdapterCapability
+		if !r.opts.Config.MockHID {
+			cap := bluetooth.ProbeLocalAdapter(r.opts.Config.DataDir)
+			btAdapterPtr = &cap
+		}
+
+		attempt++
+		if err := r.connectAndRegisterOnce(ctx, addrs, btAdapterPtr); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if attempt == 1 || attempt%5 == 0 {
+				r.logger.Warn("retrying connection to antportd hub",
+					"hub", r.opts.Config.HubAddress,
+					"attempt", attempt,
+					"next_retry", backoff.String(),
+					"err", err,
+				)
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
+		}
+
+		r.logger.Info("connected and registered with antportd hub",
+			"hub", r.opts.Config.HubAddress,
+			"node_id", r.opts.Identity.NodeID,
+			"attempts", attempt,
+		)
+		connected = true
+		backoff = minBackoff
+		attempt = 0
+	}
 }
 
 func (r *unifiedRuntime) ApplyDirective(ctx context.Context, d RouteDirective) error {

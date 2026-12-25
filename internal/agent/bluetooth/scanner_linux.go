@@ -29,15 +29,20 @@ func ParseProcInputDevices(content string) []domain.BTDeviceInfo {
 		if strings.TrimSpace(blk) == "" {
 			continue
 		}
-		var bus, name, uniq, handlers string
+		var bus, vendor, product, name, uniq, handlers string
 		var hasRel bool
 		for _, line := range strings.Split(blk, "\n") {
 			line = strings.TrimSpace(line)
 			switch {
 			case strings.HasPrefix(line, "I:"):
 				for _, f := range strings.Fields(line[2:]) {
-					if strings.HasPrefix(f, "Bus=") {
+					switch {
+					case strings.HasPrefix(f, "Bus="):
 						bus = strings.TrimPrefix(f, "Bus=")
+					case strings.HasPrefix(f, "Vendor="):
+						vendor = domain.NormalizeUSBHexID(strings.TrimPrefix(f, "Vendor="))
+					case strings.HasPrefix(f, "Product="):
+						product = domain.NormalizeUSBHexID(strings.TrimPrefix(f, "Product="))
 					}
 				}
 			case strings.HasPrefix(line, "N: Name="):
@@ -93,6 +98,8 @@ func ParseProcInputDevices(content string) []domain.BTDeviceInfo {
 			Connected: true,
 			Paired:    true,
 			HIDPath:   eventPath,
+			VendorID:  vendor,
+			ProductID: product,
 		})
 	}
 	return out

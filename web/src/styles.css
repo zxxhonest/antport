@@ -568,7 +568,7 @@ th {
 
 .ap-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(135px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(215px, 1fr));
   gap: 8px;
 }
 
@@ -657,10 +657,15 @@ th {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   width: 100%;
-  gap: 6px;
+  gap: 4px 8px;
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.ap-pill-meta > span {
+  white-space: nowrap;
 }
 
 .signal-bars {

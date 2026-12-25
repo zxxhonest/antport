@@ -1038,4 +1038,115 @@ func TestHandover_DispatchesDisconnectAndBlockToWindowsAP(t *testing.T) {
 			}
 		}
 	}
+
+	// Regression: GattProbePaused=true with HasGattQuality=false and HasRSSI=false
+	// MUST NOT be misinterpreted as RSSI 0 dBm!
+	if _, err := mgr.IngestRSSI(ctx, []roaming.RssiObservation{{
+		NodeID:          "pc-win",
+		DeviceMAC:       dev.DeviceMAC,
+		HasRSSI:         false,
+		HasGattQuality:  false,
+		GattProbePaused: true,
+		Observed:        time.Now().UTC(),
+	}}); err != nil {
+		t.Fatalf("IngestRSSI paused: %v", err)
+	}
+	afterPaused, _ := mgr.GetDevice(dev.DeviceID)
+	for _, ap := range afterPaused.SupportedAPs {
+		if ap.NodeID == "pc-win" && (ap.HasRSSI || ap.HasGattQuality || !ap.GattProbePaused) {
+			t.Fatalf("expected paused Windows AP with HasRSSI=false HasGattQuality=false GattProbePaused=true, got %+v", ap)
+		}
+	}
+}
+
+func TestStableDeviceID_AutoMigrateOnRepair_And_CollisionGuard(t *testing.T) {
+	ctx := context.Background()
+	repo, _ := store.NewFileRepository(filepath.Join(t.TempDir(), "hub"))
+	defer repo.Close()
+	reg := registry.NewMemoryRegistry(repo)
+	disp := newFakeAPDispatcher()
+	mgr := roaming.NewManager(roaming.Options{
+		Registry:     reg,
+		Repo:         repo,
+		APDispatcher: disp,
+	})
+
+	_ = reg.RegisterAgent(ctx, domain.AgentNode{
+		NodeID: "pc-win",
+		Name:   "PC-WIN",
+		OSType: domain.OSWindows,
+		BluetoothDevices: []domain.BTDeviceInfo{
+			{MAC: "F4:EE:25:4E:48:6D", Name: "V99 5.0", Category: "keyboard", Connected: true, Paired: true, VendorID: "3151", ProductID: "5027", EndpointID: "pc-win/worker/bt1"},
+		},
+	})
+	_ = reg.RegisterAgent(ctx, domain.AgentNode{NodeID: "freegate", Name: "freegate", OSType: domain.OSLinux})
+
+	dev, err := mgr.OnboardDevice(ctx, roaming.OnboardRequest{
+		DeviceMAC: "F4:EE:25:4E:48:6D",
+		Name:      "V99 5.0",
+		Category:  "keyboard",
+		Track:     domain.RoamingTrackBLE,
+	})
+	if err != nil {
+		t.Fatalf("OnboardDevice: %v", err)
+	}
+	if dev.IDSource != "pnp" || dev.ModelKey != "3151:5027:v99 5.0" {
+		t.Fatalf("expected pnp stable ID, got id=%s src=%s mk=%s", dev.DeviceID, dev.IDSource, dev.ModelKey)
+	}
+
+	// Simulate V99 5.0 re-pairing on Windows with incremented MAC 48:6D -> 49:6D (old MAC disconnected).
+	_ = reg.RegisterAgent(ctx, domain.AgentNode{
+		NodeID: "pc-win",
+		Name:   "PC-WIN",
+		OSType: domain.OSWindows,
+		BluetoothDevices: []domain.BTDeviceInfo{
+			{MAC: "F4:EE:25:4E:49:6D", Name: "V99 5.0", Category: "keyboard", Connected: true, Paired: true, VendorID: "023151", ProductID: "5027", EndpointID: "pc-win/worker/bt2"},
+		},
+	})
+	mgr.HandleNodeEvent(ctx, registry.TopologyEvent{Type: "node.updated", NodeID: "pc-win"})
+	time.Sleep(50 * time.Millisecond)
+
+	migrated, ok := mgr.GetDevice(dev.DeviceID)
+	if !ok {
+		t.Fatalf("expected same stable DeviceID %s preserved after MAC change", dev.DeviceID)
+	}
+	if migrated.DeviceMAC != "F4:EE:25:4E:49:6D" || len(migrated.KnownMACs) != 1 || migrated.KnownMACs[0] != "F4:EE:25:4E:48:6D" {
+		t.Fatalf("expected MAC migrated 48:6D->49:6D with KnownMACs history, got %+v", migrated)
+	}
+
+	// GATT telemetry for the new MAC (49:6D) must land on the SAME stable device card.
+	_, _ = mgr.IngestRSSI(ctx, []roaming.RssiObservation{{
+		NodeID:         "pc-win",
+		DeviceMAC:      "F4:EE:25:4E:49:6D",
+		HasGattQuality: true,
+		GattRTTMS:      31.5,
+		GattLossPct:    0,
+		GattProbeCount: 5,
+	}})
+	afterGatt, _ := mgr.GetDevice(dev.DeviceID)
+	if !afterGatt.SupportedAPs[0].HasGattQuality || afterGatt.SupportedAPs[0].GattRTTMS != 31.5 {
+		t.Fatalf("expected GATT update mapped to migrated device, got %+v", afterGatt.SupportedAPs)
+	}
+
+	// Collision guard: a SECOND identical V99 5.0 online simultaneously must NOT steal the first ID.
+	_ = reg.RegisterAgent(ctx, domain.AgentNode{
+		NodeID: "freegate",
+		Name:   "freegate",
+		OSType: domain.OSLinux,
+		BluetoothDevices: []domain.BTDeviceInfo{
+			{MAC: "F4:EE:25:4E:99:AA", Name: "V99 5.0", Category: "keyboard", Connected: true, Paired: true, VendorID: "3151", ProductID: "5027", EndpointID: "freegate/worker/bt9"},
+		},
+	})
+	second, err := mgr.OnboardDevice(ctx, roaming.OnboardRequest{
+		DeviceMAC: "F4:EE:25:4E:99:AA",
+		Name:      "V99 5.0",
+		Category:  "keyboard",
+		Track:     domain.RoamingTrackBLE,
+	})
+	if err != nil {
+		t.Fatalf("OnboardDevice second unit: %v", err)
+	}
+	if second.DeviceID == dev.DeviceID || second.IDSource != "mac" {
+		t.Fatalf("expected simultaneous duplicate VID:PID disambiguated by MAC, got first=%s second=%s src=%s", dev.DeviceID, second.DeviceID, second.IDSource)
+	}
 }

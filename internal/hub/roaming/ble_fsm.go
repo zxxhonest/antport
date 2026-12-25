@@ -642,12 +642,14 @@ func (m *manager) evaluateBLETrigger(ctx context.Context, deviceID string, now t
 // HandleBidReport collects candidate AP first-packet RSSI bids during the Track A bid window.
 func (m *manager) HandleBidReport(ctx context.Context, nodeID string, rep controlwire.RoamingBidReportPayload) {
 	_ = ctx
-	deviceID := rep.DeviceID
-	if deviceID == "" && rep.DeviceMAC != "" {
-		deviceID = domain.RoamingDeviceIDForMAC(rep.DeviceMAC)
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	deviceID := rep.DeviceID
+	if _, exists := m.devices[deviceID]; !exists && rep.DeviceMAC != "" {
+		if resolved, ok := m.resolveDeviceIDByMACLocked(domain.NormalizeMAC(rep.DeviceMAC)); ok {
+			deviceID = resolved
+		}
+	}
 	fsm := m.bleFSM[deviceID]
 	if fsm == nil || fsm.phase != blePhaseBidding || nodeID == fsm.bidFromAP {
 		return

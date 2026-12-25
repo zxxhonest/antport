@@ -218,7 +218,13 @@ export interface BLEBondingStateRefDTO {
 
 export interface RoamingDeviceDTO {
   device_id: string
+  id_source?: 'serial' | 'pnp' | 'mac'
+  model_key?: string
+  vendor_id?: string
+  product_id?: string
+  serial_number?: string
   device_mac: string
+  known_macs?: string[]
   name: string
   category: string
   media_type: MediaType

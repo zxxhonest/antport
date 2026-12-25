@@ -43,6 +43,21 @@ const trackLabel = computed(() =>
   props.device.roaming_track === 'ble_identity_clone' ? 'BLE 伪装漫游' : '经典多配漫游'
 )
 
+const idSourceBadge = computed(() => {
+  switch (props.device.id_source) {
+    case 'serial':
+      return { label: '序列号锁定', cls: 'badge-ok', tip: `GATT 0x2A25 序列号: ${props.device.serial_number ?? ''}` }
+    case 'pnp':
+      return {
+        label: `型号指纹 ${props.device.vendor_id ?? ''}:${props.device.product_id ?? ''}`,
+        cls: 'badge-accent',
+        tip: '重配换 MAC 时若旧地址离线将自动关联迁移'
+      }
+    default:
+      return { label: 'MAC 标识', cls: 'badge-off', tip: '设备未提供序列号或 VID/PID，按 MAC 标识' }
+  }
+})
+
 const stateMeta = computed(() => {
   switch (props.device.state) {
     case 'CONNECTED':
@@ -132,7 +147,7 @@ function rssiBars(ap: RoamingAPStateDTO): { lit: number; cls: string; text: stri
           showBars: false
         }
       }
-      return { lit: 0, cls: 'mid', text: 'GATT 探测中...', tip: '正在通过 Windows GATT 实测延迟与丢包率', showBars: false }
+      return { lit: 0, cls: 'mid', text: 'GATT 探测中', tip: '正在通过 Windows GATT 实测延迟与丢包率', showBars: false }
     }
     return { lit: 0, cls: 'mid', text: '测距中...', tip: '等待 Linux VHCI 代理返回首次 HCI_Read_RSSI 采样', showBars: false }
   }
@@ -360,8 +375,14 @@ async function onRemoveFromPool(): Promise<void> {
             <span v-if="device.simulated" class="badge badge-warn">模拟</span>
             <span class="badge" :class="stateMeta.cls">{{ stateMeta.label }}</span>
           </div>
-          <div class="mono" style="color: var(--text-muted); font-size: 11px; margin-top: 3px">
-            MAC: {{ device.device_mac }}
+          <div class="mono" style="color: var(--text-muted); font-size: 11px; margin-top: 3px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+            <span>ID: {{ device.device_id }}</span>
+            <span class="badge" style="font-size: 10px; padding: 1px 6px" :class="idSourceBadge.cls" :title="idSourceBadge.tip">
+              {{ idSourceBadge.label }}
+            </span>
+            <span :title="device.known_macs?.length ? '历史 MAC: ' + device.known_macs.join(', ') : ''">
+              MAC: {{ device.device_mac }}
+            </span>
           </div>
         </div>
       </div>

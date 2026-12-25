@@ -93,7 +93,10 @@ var (
 	}
 )
 
-var reBTDevMAC = regexp.MustCompile(`(?i)DEV_([0-9A-F]{12})`)
+var (
+	reBTDevMAC   = regexp.MustCompile(`(?i)DEV_([0-9A-F]{12})`)
+	reBTVIDPID   = regexp.MustCompile(`(?i)VID&([0-9A-F]{4,6})_PID&([0-9A-F]{4})`)
+)
 
 type btSystemTime struct {
 	Year, Month, DayOfWeek, Day, Hour, Minute, Second, Milliseconds uint16
@@ -162,6 +165,43 @@ func scanPnPBluetooth(byMAC map[string]domain.BTDeviceInfo, order *[]string, kbd
 		return
 	}
 	defer procSetupDiDestroyDevInfoLst.Call(hInfo)
+
+	// Collect VID/PID from present BTHLEDEVICE\ / BTHENUM\ child instance IDs (zero air traffic).
+	vidPidByMAC := make(map[string][2]string)
+	for idx := uintptr(0); ; idx++ {
+		var dev spDevInfoData
+		dev.CbSize = uint32(unsafe.Sizeof(dev))
+		ok, _, _ := procSetupDiEnumDeviceInfo.Call(hInfo, idx, uintptr(unsafe.Pointer(&dev)))
+		if ok == 0 {
+			break
+		}
+		instID := getDeviceInstanceID(hInfo, &dev)
+		if m := reBTVIDPID.FindStringSubmatch(instID); len(m) == 3 {
+			if mm := reBTDevMAC.FindStringSubmatch(instID); len(mm) == 2 {
+				vid := domain.NormalizeUSBHexID(m[1])
+				pid := domain.NormalizeUSBHexID(m[2])
+				if vid != "" && pid != "" {
+					vidPidByMAC[domain.NormalizeMAC(mm[1])] = [2]string{vid, pid}
+				}
+			} else {
+				// BTHLEDEVICE\{...}_DEV_VID&023151_PID&5027_REV&0300_F4EE254E486D\...
+				upper := strings.ToUpper(instID)
+				if idx2 := strings.LastIndex(upper, "_"); idx2 >= 0 {
+					tail := upper[idx2+1:]
+					if slash := strings.IndexAny(tail, "\\&"); slash >= 0 {
+						tail = tail[:slash]
+					}
+					if len(tail) == 12 {
+						vid := domain.NormalizeUSBHexID(m[1])
+						pid := domain.NormalizeUSBHexID(m[2])
+						if vid != "" && pid != "" {
+							vidPidByMAC[domain.NormalizeMAC(tail)] = [2]string{vid, pid}
+						}
+					}
+				}
+			}
+		}
+	}
 
 	for idx := uintptr(0); ; idx++ {
 		var dev spDevInfoData
@@ -238,6 +278,7 @@ func scanPnPBluetooth(byMAC map[string]domain.BTDeviceInfo, order *[]string, kbd
 			continue
 		}
 
+		vp := vidPidByMAC[domain.NormalizeMAC(mac)]
 		_ = devKeyBTFlags
 		byMAC[mac] = domain.BTDeviceInfo{
 			MAC:           mac,
@@ -246,6 +287,9 @@ func scanPnPBluetooth(byMAC map[string]domain.BTDeviceInfo, order *[]string, kbd
 			Category:      cat,
 			Connected:     connected,
 			Paired:        true,
+			VendorID:      vp[0],
+			ProductID:     vp[1],
+			SerialNumber:  getCachedBLESerial(mac),
 		}
 		*order = append(*order, mac)
 	}

@@ -192,7 +192,6 @@ func (m *manager) OnboardDevice(ctx context.Context, req OnboardRequest) (domain
 	if !isValidMAC(mac) {
 		return domain.RoamingDevice{}, fmt.Errorf("%w: %q", ErrInvalidMAC, req.DeviceMAC)
 	}
-	deviceID := domain.RoamingDeviceIDForMAC(mac)
 	now := time.Now().UTC()
 
 	// Collect current nodes from registry without holding m.mu.
@@ -203,6 +202,7 @@ func (m *manager) OnboardDevice(ctx context.Context, req OnboardRequest) (domain
 	nodeByID := make(map[string]domain.AgentNode, len(allNodes))
 	matchedByNode := make(map[string]matchedPeripheral)
 	var discoveredName, discoveredCategory string
+	var discoveredVID, discoveredPID, discoveredSerial string
 	var discoveredMedia domain.MediaType
 	var affectedNodeIDs []string
 
@@ -220,6 +220,15 @@ func (m *manager) OnboardDevice(ctx context.Context, req OnboardRequest) (domain
 			if discoveredMedia == "" {
 				discoveredMedia = mp.MediaType
 			}
+			if discoveredVID == "" {
+				discoveredVID = mp.VendorID
+			}
+			if discoveredPID == "" {
+				discoveredPID = mp.ProductID
+			}
+			if discoveredSerial == "" {
+				discoveredSerial = mp.SerialNumber
+			}
 		}
 	}
 
@@ -229,6 +238,18 @@ func (m *manager) OnboardDevice(ctx context.Context, req OnboardRequest) (domain
 	}
 	if name == "" {
 		name = mac
+	}
+
+	deviceID, idSource, modelKey := domain.ComputeStableDeviceID(mac, discoveredVID, discoveredPID, discoveredSerial, name)
+	// Collision guard: if two identical VID:PID peripherals (without unique serial numbers) are
+	// simultaneously connected with different MACs, disambiguate the second unit by MAC.
+	if idSource == "pnp" {
+		m.mu.RLock()
+		if ex, exists := m.devices[deviceID]; exists && ex.DeviceMAC != mac && isMACConnectedAnywhere(allNodes, ex.DeviceMAC) {
+			deviceID = domain.RoamingDeviceIDForMAC(mac)
+			idSource = "mac"
+		}
+		m.mu.RUnlock()
 	}
 
 	category := strings.ToLower(strings.TrimSpace(req.Category))
@@ -318,15 +339,17 @@ func (m *manager) OnboardDevice(ctx context.Context, req OnboardRequest) (domain
 		simulated = false
 	}
 
-	// Check whether the hub vault already holds a synced BLE bonding key for this MAC
-	// (e.g., device was previously synced, removed from the pool, and re-added).
+	// Check whether the hub vault already holds a synced BLE bonding key for this device
+	// ONLY when the MAC matches (re-pairing with a new MAC generates a new LTK).
 	var cachedBonding domain.BondingState
 	hasCachedBonding := false
 	if track == domain.RoamingTrackBLE && m.repo != nil && m.vault != nil {
 		if blob, err := m.repo.GetRoamingBondingState(ctx, deviceID); err == nil && len(blob) > 0 {
 			if st, oerr := m.vault.Open(blob); oerr == nil && (st.LTKHex != "" || st.IRKHex != "") {
-				cachedBonding = st
-				hasCachedBonding = true
+				if st.DeviceMAC == "" || domain.NormalizeMAC(st.DeviceMAC) == mac {
+					cachedBonding = st
+					hasCachedBonding = true
+				}
 			}
 		}
 	}
@@ -419,6 +442,11 @@ func (m *manager) OnboardDevice(ctx context.Context, req OnboardRequest) (domain
 
 	dev := domain.RoamingDevice{
 		DeviceID:         deviceID,
+		IDSource:         idSource,
+		ModelKey:         modelKey,
+		VendorID:         domain.NormalizeUSBHexID(discoveredVID),
+		ProductID:        domain.NormalizeUSBHexID(discoveredPID),
+		SerialNumber:     domain.NormalizeSerialNumber(discoveredSerial),
 		DeviceMAC:        mac,
 		Name:             name,
 		Category:         category,
@@ -984,7 +1012,86 @@ func (m *manager) HandleNodeEvent(ctx context.Context, evt registry.TopologyEven
 	}
 
 	var changed []domain.RoamingDevice
+	var migratedNotify []struct {
+		deviceID string
+		nodeID   string
+		needSync bool
+	}
+	var allNodesSnapshot []domain.AgentNode
+	if hasNode && m.reg != nil {
+		allNodesSnapshot = m.reg.ListNodes()
+	}
 	m.mu.Lock()
+	// Step 1: detect re-paired devices whose MAC changed (e.g., V99 5.0 48:6D -> 49:6D)
+	// using Tier 1 Serial Number (0x2A25) or Tier 2 ModelKey (VID:PID:name when old MAC is offline).
+	if hasNode {
+		for _, bt := range node.BluetoothDevices {
+			if !bt.Connected || bt.MAC == "" {
+				continue
+			}
+			newMAC := domain.NormalizeMAC(bt.MAC)
+			if _, already := m.resolveDeviceIDByMACLocked(newMAC); already {
+				continue
+			}
+			candID, candSrc, candModel := domain.ComputeStableDeviceID(newMAC, bt.VendorID, bt.ProductID, bt.SerialNumber, bt.Name)
+			for id, dev := range m.devices {
+				if dev.Simulated || dev.DeviceMAC == newMAC {
+					continue
+				}
+				matchSerial := candSrc == "serial" && domain.NormalizeSerialNumber(dev.SerialNumber) != "" && dev.DeviceID == candID
+				matchModel := candSrc == "pnp" && candModel != "" && dev.ModelKey == candModel && !isMACConnectedAnywhere(allNodesSnapshot, dev.DeviceMAC)
+				if !matchSerial && !matchModel {
+					continue
+				}
+				oldMAC := dev.DeviceMAC
+				if !containsStr(dev.KnownMACs, oldMAC) {
+					dev.KnownMACs = append(dev.KnownMACs, oldMAC)
+				}
+				dev.DeviceMAC = newMAC
+				if vid := domain.NormalizeUSBHexID(bt.VendorID); vid != "" {
+					dev.VendorID = vid
+				}
+				if pid := domain.NormalizeUSBHexID(bt.ProductID); pid != "" {
+					dev.ProductID = pid
+				}
+				if sn := domain.NormalizeSerialNumber(bt.SerialNumber); sn != "" {
+					dev.SerialNumber = sn
+					dev.IDSource = "serial"
+				}
+				if candModel != "" && dev.ModelKey == "" {
+					dev.ModelKey = candModel
+				}
+				for i := range dev.SupportedAPs {
+					if dev.SupportedAPs[i].NodeID != node.NodeID {
+						dev.SupportedAPs[i].KeySynced = false
+					} else {
+						dev.SupportedAPs[i].EndpointID = bt.EndpointID
+						dev.SupportedAPs[i].Paired = true
+					}
+				}
+				dev.ActiveAPNodeID = node.NodeID
+				dev.PendingAPNodeID = ""
+				dev.State = domain.RoamingStateConnected
+				dev.BondingSyncStatus = computeBondingSyncStatus(dev.SupportedAPs)
+				dev.UpdatedAt = time.Now().UTC()
+				m.devices[id] = dev.Clone()
+				changed = append(changed, dev.Clone())
+				migratedNotify = append(migratedNotify, struct {
+					deviceID string
+					nodeID   string
+					needSync bool
+				}{deviceID: id, nodeID: node.NodeID, needSync: dev.RoamingTrack == domain.RoamingTrackBLE})
+				m.logger.Info("auto-migrated roaming device MAC after re-pair",
+					"device_id", id,
+					"id_source", dev.IDSource,
+					"old_mac", oldMAC,
+					"new_mac", newMAC,
+					"node", node.Name,
+				)
+				break
+			}
+		}
+	}
 	for id, dev := range m.devices {
 		ap := findAP(dev.SupportedAPs, evt.NodeID)
 		if ap == nil {
@@ -1020,6 +1127,22 @@ func (m *manager) HandleNodeEvent(ctx context.Context, evt registry.TopologyEven
 				updated = true
 			}
 			if mp, found := findMatchingPeripheral(node, dev.DeviceMAC); found {
+				if mp.VendorID != "" && dev.VendorID == "" {
+					dev.VendorID = domain.NormalizeUSBHexID(mp.VendorID)
+					updated = true
+				}
+				if mp.ProductID != "" && dev.ProductID == "" {
+					dev.ProductID = domain.NormalizeUSBHexID(mp.ProductID)
+					updated = true
+				}
+				if mp.SerialNumber != "" && dev.SerialNumber == "" {
+					dev.SerialNumber = domain.NormalizeSerialNumber(mp.SerialNumber)
+					updated = true
+				}
+				if dev.ModelKey == "" && dev.VendorID != "" && dev.ProductID != "" {
+					dev.ModelKey = domain.BuildModelKey(dev.VendorID, dev.ProductID, dev.Name)
+					updated = true
+				}
 				if ap.EndpointID != mp.EndpointID || !ap.Paired {
 					ap.EndpointID = mp.EndpointID
 					ap.Paired = mp.Paired || mp.Connected
@@ -1078,6 +1201,15 @@ func (m *manager) HandleNodeEvent(ctx context.Context, evt registry.TopologyEven
 		}
 		m.emit("roaming.device.updated", dev)
 	}
+	for _, mn := range migratedNotify {
+		m.notifyNodeRefresh(mn.nodeID)
+		if mn.needSync && m.apDisp != nil {
+			did := mn.deviceID
+			go func() {
+				_ = m.RequestAutoSyncBonding(context.Background(), did)
+			}()
+		}
+	}
 }
 
 func (m *manager) handleNodeRTTMetrics(evt registry.TopologyEvent) {
@@ -1123,11 +1255,11 @@ func (m *manager) IngestRSSI(ctx context.Context, batch []RssiObservation) ([]Ha
 	m.mu.Lock()
 	for _, obs := range batch {
 		mac := domain.NormalizeMAC(obs.DeviceMAC)
-		deviceID := domain.RoamingDeviceIDForMAC(mac)
-		dev, ok := m.devices[deviceID]
-		if !ok {
+		deviceID, found := m.resolveDeviceIDByMACLocked(mac)
+		if !found {
 			continue
 		}
+		dev := m.devices[deviceID]
 		ap := findAP(dev.SupportedAPs, obs.NodeID)
 		if ap == nil {
 			continue
@@ -1142,8 +1274,13 @@ func (m *manager) IngestRSSI(ctx context.Context, batch []RssiObservation) ([]Ha
 		if obs.GattProbePaused {
 			ap.GattProbePaused = true
 			ap.HasGattQuality = false
+			if !obs.HasRSSI && ap.OSType == domain.OSWindows {
+				ap.HasRSSI = false
+				ap.RssiDBm = 0
+				ap.FilteredRssiDBm = 0
+			}
 		}
-		updateRSSI := obs.HasRSSI || !obs.HasGattQuality
+		updateRSSI := obs.HasRSSI || (!obs.HasGattQuality && !obs.GattProbePaused)
 		if updateRSSI {
 			ap.RssiDBm = obs.RssiDBm
 			if !ap.HasRSSI {
@@ -1189,8 +1326,12 @@ func (m *manager) IngestRSSI(ctx context.Context, batch []RssiObservation) ([]Ha
 	}
 	// Run Track A BLE soft-handover trigger evaluation using each device's latest observation timestamp.
 	latestByDev := make(map[string]time.Time, len(batch))
+	m.mu.RLock()
 	for _, obs := range batch {
-		did := domain.RoamingDeviceIDForMAC(domain.NormalizeMAC(obs.DeviceMAC))
+		did, ok := m.resolveDeviceIDByMACLocked(domain.NormalizeMAC(obs.DeviceMAC))
+		if !ok {
+			continue
+		}
 		ts := obs.Observed
 		if ts.IsZero() {
 			ts = now
@@ -1199,6 +1340,7 @@ func (m *manager) IngestRSSI(ctx context.Context, batch []RssiObservation) ([]Ha
 			latestByDev[did] = ts
 		}
 	}
+	m.mu.RUnlock()
 	for did, ts := range latestByDev {
 		m.evaluateBLETrigger(ctx, did, ts)
 	}
@@ -1213,7 +1355,13 @@ func (m *manager) SyncLinkKey(ctx context.Context, deviceMAC string, linkKey []b
 	if m.repo == nil {
 		return nil
 	}
-	return m.repo.SaveRoamingBondingState(ctx, domain.RoamingDeviceIDForMAC(mac), linkKey)
+	m.mu.RLock()
+	devID, ok := m.resolveDeviceIDByMACLocked(mac)
+	m.mu.RUnlock()
+	if !ok {
+		devID = domain.RoamingDeviceIDForMAC(mac)
+	}
+	return m.repo.SaveRoamingBondingState(ctx, devID, linkKey)
 }
 
 func (m *manager) replaceBindings(ctx context.Context, deviceID string, bindings []domain.RoamingConsumerBinding) (domain.RoamingDevice, error) {
@@ -1281,13 +1429,61 @@ func (m *manager) notifyNodeRefresh(nodeID string) {
 	}
 }
 
+func (m *manager) resolveDeviceIDByMACLocked(normalizedMAC string) (string, bool) {
+	if normalizedMAC == "" {
+		return "", false
+	}
+	for id, dev := range m.devices {
+		if domain.NormalizeMAC(dev.DeviceMAC) == normalizedMAC {
+			return id, true
+		}
+	}
+	for id, dev := range m.devices {
+		for _, old := range dev.KnownMACs {
+			if domain.NormalizeMAC(old) == normalizedMAC {
+				return id, true
+			}
+		}
+	}
+	return "", false
+}
+
+func isMACConnectedAnywhere(nodes []domain.AgentNode, normalizedMAC string) bool {
+	if normalizedMAC == "" {
+		return false
+	}
+	for _, n := range nodes {
+		if n.Status != domain.NodeOnline {
+			continue
+		}
+		for _, bt := range n.BluetoothDevices {
+			if bt.Connected && domain.NormalizeMAC(bt.MAC) == normalizedMAC {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func containsStr(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
 type matchedPeripheral struct {
-	Name       string
-	Category   string
-	MediaType  domain.MediaType
-	EndpointID string
-	Connected  bool
-	Paired     bool
+	Name         string
+	Category     string
+	MediaType    domain.MediaType
+	EndpointID   string
+	Connected    bool
+	Paired       bool
+	VendorID     string
+	ProductID    string
+	SerialNumber string
 }
 
 func findMatchingPeripheral(node domain.AgentNode, normalizedMAC string) (matchedPeripheral, bool) {
@@ -1303,24 +1499,30 @@ func findMatchingPeripheral(node domain.AgentNode, normalizedMAC string) (matche
 				}
 			}
 			return matchedPeripheral{
-				Name:       bt.Name,
-				Category:   bt.Category,
-				MediaType:  mt,
-				EndpointID: bt.EndpointID,
-				Connected:  bt.Connected,
-				Paired:     bt.Paired,
+				Name:         bt.Name,
+				Category:     bt.Category,
+				MediaType:    mt,
+				EndpointID:   bt.EndpointID,
+				Connected:    bt.Connected,
+				Paired:       bt.Paired,
+				VendorID:     bt.VendorID,
+				ProductID:    bt.ProductID,
+				SerialNumber: bt.SerialNumber,
 			}, true
 		}
 	}
 	for _, ep := range node.Endpoints {
-		if ep.Metadata != nil && domain.NormalizeMAC(ep.Metadata["mac"]) == normalizedMAC {
+		if ep.Metadata != nil && (domain.NormalizeMAC(ep.Metadata["mac"]) == normalizedMAC || domain.NormalizeMAC(ep.Metadata["bt_mac"]) == normalizedMAC) {
 			return matchedPeripheral{
-				Name:       ep.Name,
-				Category:   ep.Metadata["category"],
-				MediaType:  ep.MediaType,
-				EndpointID: ep.EndpointID,
-				Connected:  ep.State != "UNAVAILABLE",
-				Paired:     true,
+				Name:         ep.Name,
+				Category:     ep.Metadata["category"],
+				MediaType:    ep.MediaType,
+				EndpointID:   ep.EndpointID,
+				Connected:    ep.State != "UNAVAILABLE",
+				Paired:       true,
+				VendorID:     ep.Metadata["vendor_id"],
+				ProductID:    ep.Metadata["product_id"],
+				SerialNumber: ep.Metadata["serial_number"],
 			}, true
 		}
 	}

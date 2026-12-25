@@ -57,6 +57,15 @@ func BuildEndpointsForBT(nodeID string, devices []domain.BTDeviceInfo) ([]domain
 		if d.HIDPath != "" {
 			meta["hid_path"] = d.HIDPath
 		}
+		if d.VendorID != "" {
+			meta["vendor_id"] = d.VendorID
+		}
+		if d.ProductID != "" {
+			meta["product_id"] = d.ProductID
+		}
+		if d.SerialNumber != "" {
+			meta["serial_number"] = d.SerialNumber
+		}
 
 		switch d.Category {
 		case "keyboard", "mouse", "combo", "hid":

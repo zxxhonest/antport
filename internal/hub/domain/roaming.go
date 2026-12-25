@@ -324,9 +324,15 @@ type BLEBondingStateRef struct {
 // Its RF ingress plane (SupportedAPs / ActiveAPNodeID) and consumer plane (ConsumerBindings)
 // evolve independently.
 type RoamingDevice struct {
-	DeviceID         string                   `json:"device_id"`
-	DeviceMAC        string                   `json:"device_mac"`
-	Name             string                   `json:"name"`
+	DeviceID          string                   `json:"device_id"`
+	IDSource          string                   `json:"id_source,omitempty"` // "serial" | "pnp" | "mac"
+	ModelKey          string                   `json:"model_key,omitempty"`
+	VendorID          string                   `json:"vendor_id,omitempty"`
+	ProductID         string                   `json:"product_id,omitempty"`
+	SerialNumber      string                   `json:"serial_number,omitempty"`
+	DeviceMAC         string                   `json:"device_mac"`
+	KnownMACs         []string                 `json:"known_macs,omitempty"`
+	Name              string                   `json:"name"`
 	Category         string                   `json:"category"` // "keyboard" | "mouse" | "combo" | "hid" | "headphone" | "speaker" | "headset" | "microphone" | "audio"
 	MediaType        MediaType                `json:"media_type"`
 	RoamingTrack     RoamingTrack             `json:"roaming_track"`
@@ -371,6 +377,11 @@ func (d RoamingDevice) Clone() RoamingDevice {
 	if d.LastHandoverAt != nil {
 		t := *d.LastHandoverAt
 		d.LastHandoverAt = &t
+	}
+	if d.KnownMACs != nil {
+		km := make([]string, len(d.KnownMACs))
+		copy(km, d.KnownMACs)
+		d.KnownMACs = km
 	}
 	return d
 }

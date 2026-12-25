@@ -82,6 +82,9 @@ type BTDeviceInfo struct {
 	Paired        bool   `json:"paired"`
 	HIDPath       string `json:"hid_path,omitempty"`
 	EndpointID    string `json:"endpoint_id,omitempty"`
+	VendorID      string `json:"vendor_id,omitempty"`     // 4-char uppercase hex, e.g. "3151"
+	ProductID     string `json:"product_id,omitempty"`    // 4-char uppercase hex, e.g. "5027"
+	SerialNumber  string `json:"serial_number,omitempty"` // GATT 0x2A25 when meaningful
 }
 
 // AudioDeviceInfo describes an audio playback or capture device discovered on an ant-agent host
